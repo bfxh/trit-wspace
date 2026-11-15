@@ -1,13 +1,14 @@
-//! 三档语义编辑的**表示对照**：3 行 one-hot vs 2 行二进制编码。
+//! 三档语义编辑：表示对照 + 降维对照。
 //!
-//! 同一份数据（`sts-bench-pairs.json`，400 对 STS-B 句向量，384 维，score 0..5）、
-//! 同一套输入（`a - b` 三值化）、同一个逐点贪心器，只换输出编码：
+//! 同一份数据（`sts-bench-pairs.json`，400 对 STS-B 句向量，384 维，score 0..5），
+//! 三档 = 低 `<1.5` / 中 `1.5..=3.5` / 高 `>3.5`。两组实验：
 //!
-//! - **one-hot**：3 行，目标档 = `Pos`，其余 = `Neg`；候选 3×384×2 = 2304/步。
-//! - **binary**：2 行，`低=(-,-)`、`中=(-,+)`、`高=(+,+)`；候选 2×384×2 = 1536/步。
+//! 1. **表示**：3 行 one-hot vs 2 行二进制（`(-,-)`/`(-,+)`/`(+,+)`）；
+//! 2. **降维**：全 384 列贪心 vs 只用「承重 top-k 列」贪心。
 //!
-//! 要回答的问题：把三档压成两个 bit，能不能在**更少的候选**下拿到**更大的下降**？
-//! 顺带验证：二进制表示下「行级清零」是否终于有语义（去掉一个 bit）。
+//! 降维的收益**不在**「每步下降更多」——贪心本来每步就取全局最优，限制候选列只会
+//! 不变或变差。收益在**同等评估预算能走更多步**。所以对照必须按相同评估数比较
+//! 最终失配，而不是按相同步数。
 
 use std::env;
 
@@ -19,8 +20,10 @@ use trit_wspace::trit::Trit;
 
 const DEFAULT_PAIRS: &str = "C:/Users/lbx13/AppData/Local/Temp/sts-bench-pairs.json";
 const PER_TIER: usize = 40;
-const MAX_EDITS: usize = 5;
 const TIERS: usize = 3;
+/// 评估预算：等于 one-hot 全列 5 步的评估数（`5 × 3×384×2`）。
+const BUDGET: usize = 5 * 3 * 384 * 2;
+const TOP_K: [usize; 2] = [32, 64];
 
 fn main() {
     let path = env::args()
@@ -56,6 +59,7 @@ fn main() {
         tiers[2].len(),
         selected.len()
     );
+    println!("评估预算 = {BUDGET}（= one-hot 全列 5 步）");
 
     let features: Vec<Vec<f32>> = selected
         .iter()
@@ -70,20 +74,64 @@ fn main() {
         .collect();
     let centroids = centroids(&selected, cols);
 
-    let one_hot = run_one_hot(&features, &selected, &centroids, cols);
-    let binary = run_binary(&features, &selected, &centroids, cols);
+    let mut runs = Vec::new();
+    runs.push(run_one_hot(&features, &selected, &centroids, cols));
 
-    println!("\n=== 表示对照（同一数据、同一贪心器、{MAX_EDITS} 步封顶）===");
-    println!(
-        "{:<10} {:>4} {:>8} {:>8} {:>8} {:>8} {:>7}",
-        "表示", "行数", "候选/步", "初始失配", "编辑后", "下降", "库 loss"
+    // 二进制表示：全列 + 两个降维档
+    let (mut binary_weights, binary_expected) = binary_init(&centroids, &selected, cols);
+    let baseline = total_wrong(
+        &binary_weights,
+        &[0.0f32; 2],
+        2,
+        cols,
+        &features,
+        &binary_expected,
     );
-    for run in [&one_hot, &binary] {
+    let gains = column_gains(
+        &mut binary_weights,
+        &[0.0f32; 2],
+        2,
+        cols,
+        &features,
+        &binary_expected,
+        baseline,
+    );
+    let mut weights = binary_weights.clone();
+    runs.push(run_binary(
+        "binary",
+        &mut weights,
+        2,
+        cols,
+        &features,
+        &binary_expected,
+        &(0..cols).collect::<Vec<usize>>(),
+    ));
+    for k in TOP_K {
+        let mut weights = binary_weights.clone();
+        runs.push(run_binary(
+            &format!("binary/top{k}"),
+            &mut weights,
+            2,
+            cols,
+            &features,
+            &binary_expected,
+            &gains[..k.min(gains.len())],
+        ));
+    }
+
+    println!("\n=== 对照（评估预算统一为 {BUDGET}）===");
+    println!(
+        "{:<14} {:>4} {:>5} {:>8} {:>5} {:>8} {:>8} {:>8} {:>8}",
+        "表示", "行数", "列数", "候选/步", "步数", "初始失配", "最终", "下降", "库 loss"
+    );
+    for run in &runs {
         println!(
-            "{:<10} {:>4} {:>8} {:>8} {:>8} {:>8} {:>7.4}",
+            "{:<14} {:>4} {:>5} {:>8} {:>5} {:>8} {:>8} {:>8} {:>8.4}",
             run.name,
             run.rows,
+            run.cols_used,
             run.candidates,
+            run.steps,
             run.initial,
             run.final_,
             run.initial - run.final_,
@@ -92,21 +140,22 @@ fn main() {
     }
     println!(
         "\n判定总数：one-hot {}、binary {}",
-        features.len() * one_hot.rows,
-        features.len() * binary.rows
+        features.len() * TIERS,
+        features.len() * 2
     );
 }
 
 struct Run {
-    name: &'static str,
+    name: String,
     rows: usize,
+    cols_used: usize,
     candidates: usize,
+    steps: usize,
     initial: usize,
     final_: usize,
     library_loss: f32,
 }
 
-/// 3 行 one-hot：每行是一个档位的类质心。
 fn run_one_hot(
     features: &[Vec<f32>],
     selected: &[(usize, &Value)],
@@ -129,62 +178,105 @@ fn run_one_hot(
         })
         .collect();
     let bias = vec![0.0f32; rows];
-    let (initial, final_) = greedy(&mut weights, &bias, rows, cols, features, &expected);
-    let trits: Vec<i8> = weights.iter().map(|&value| value as i8).collect();
-    let library = library_loss(&trits, &bias, rows, cols, features, &expected);
-    Run {
-        name: "one-hot",
+    let allowed: Vec<usize> = (0..cols).collect();
+    let (initial, final_, steps) = greedy(
+        &mut weights,
+        &bias,
         rows,
+        cols,
+        features,
+        &expected,
+        &allowed,
+    );
+    let trits: Vec<i8> = weights.iter().map(|&value| value as i8).collect();
+    Run {
+        name: "one-hot".to_string(),
+        rows,
+        cols_used: cols,
         candidates: rows * cols * 2,
+        steps,
         initial,
         final_,
-        library_loss: library,
+        library_loss: library_loss(&trits, &bias, rows, cols, features, &expected),
     }
 }
 
-/// 2 行二进制：`低=(-,-)`、`中=(-,+)`、`高=(+,+)`。
 fn run_binary(
-    features: &[Vec<f32>],
-    selected: &[(usize, &Value)],
-    centroids: &[Vec<f64>],
+    name: &str,
+    weights: &mut [f32],
+    rows: usize,
     cols: usize,
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+    allowed: &[usize],
 ) -> Run {
-    let rows = 2;
-    let mut weights = vec![0.0f32; rows * cols];
+    let bias = vec![0.0f32; rows];
+    let candidates = allowed.len() * rows * 2;
+    let (initial, final_, steps) = greedy(weights, &bias, rows, cols, features, expected, allowed);
+    let trits: Vec<i8> = weights.iter().map(|&value| value as i8).collect();
+    Run {
+        name: name.to_string(),
+        rows,
+        cols_used: allowed.len(),
+        candidates,
+        steps,
+        initial,
+        final_,
+        library_loss: library_loss(&trits, &bias, rows, cols, features, expected),
+    }
+}
+
+fn binary_init(
+    centroids: &[Vec<f64>],
+    selected: &[(usize, &Value)],
+    cols: usize,
+) -> (Vec<f32>, Vec<Vec<Trit>>) {
+    let mut weights = vec![0.0f32; 2 * cols];
     for col in 0..cols {
-        // bit1：高 vs 低+中；bit0：中+高 vs 低
         let bit1 = centroids[2][col] - (centroids[0][col] + centroids[1][col]) / 2.0;
         let bit0 = (centroids[1][col] + centroids[2][col]) / 2.0 - centroids[0][col];
         weights[col] = f32::from(sign(bit1).to_i8());
         weights[cols + col] = f32::from(sign(bit0).to_i8());
     }
-    let expected: Vec<Vec<Trit>> = selected
+    let expected = selected
         .iter()
         .map(|(tier, _)| binary_expect(*tier))
         .collect();
-    let bias = vec![0.0f32; rows];
-    let (initial, final_) = greedy(&mut weights, &bias, rows, cols, features, &expected);
-    let trits: Vec<i8> = weights.iter().map(|&value| value as i8).collect();
-    let library = library_loss(&trits, &bias, rows, cols, features, &expected);
-    Run {
-        name: "binary",
-        rows,
-        candidates: rows * cols * 2,
-        initial,
-        final_,
-        library_loss: library,
-    }
+    (weights, expected)
 }
 
-fn binary_expect(tier: usize) -> Vec<Trit> {
-    match tier {
-        0 => vec![Trit::Neg, Trit::Neg],
-        1 => vec![Trit::Neg, Trit::Pos],
-        _ => vec![Trit::Pos, Trit::Pos],
-    }
+/// 列级承重探针：每列试遍（行 × 目标值），取最大失配下降量。
+fn column_gains(
+    weights: &mut [f32],
+    bias: &[f32],
+    rows: usize,
+    cols: usize,
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+    baseline: usize,
+) -> Vec<usize> {
+    let mut scored: Vec<(usize, isize)> = (0..cols)
+        .map(|col| {
+            let mut best = 0isize;
+            for row in 0..rows {
+                let original = weights[row * cols + col];
+                for to in [-1.0f32, 0.0, 1.0] {
+                    if to == original {
+                        continue;
+                    }
+                    weights[row * cols + col] = to;
+                    let wrong = total_wrong(weights, bias, rows, cols, features, expected);
+                    weights[row * cols + col] = original;
+                    best = best.max(baseline as isize - wrong as isize);
+                }
+            }
+            (col, best)
+        })
+        .collect();
+    scored.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+    scored.into_iter().map(|(col, _)| col).collect()
 }
 
-/// 逐点贪心：每步选让失配下降最多的单格，直到不下降或步数用尽。
 fn greedy(
     weights: &mut [f32],
     bias: &[f32],
@@ -192,13 +284,17 @@ fn greedy(
     cols: usize,
     features: &[Vec<f32>],
     expected: &[Vec<Trit>],
-) -> (usize, usize) {
+    allowed: &[usize],
+) -> (usize, usize, usize) {
     let initial = total_wrong(weights, bias, rows, cols, features, expected);
+    let candidates = allowed.len() * rows * 2;
+    let max_edits = (BUDGET / candidates.max(1)).max(1);
     let mut current = initial;
-    for _ in 0..MAX_EDITS {
+    let mut steps = 0usize;
+    for _ in 0..max_edits {
         let mut best: Option<(usize, usize, f32, usize)> = None;
         for row in 0..rows {
-            for col in 0..cols {
+            for &col in allowed {
                 let original = weights[row * cols + col];
                 for to in [-1.0f32, 0.0, 1.0] {
                     if to == original {
@@ -221,8 +317,9 @@ fn greedy(
         }
         weights[row * cols + col] = to;
         current = wrong;
+        steps += 1;
     }
-    (initial, current)
+    (initial, current, steps)
 }
 
 fn total_wrong(
@@ -249,7 +346,6 @@ fn total_wrong(
     wrong
 }
 
-/// 用库入口（`grouped_repair::loss`）复核，确保手算不是自说自话。
 fn library_loss(
     trits: &[i8],
     bias: &[f32],
@@ -281,7 +377,14 @@ fn library_loss(
     trit_wspace::grouped_repair::loss(&layer, &oracle).expect("loss")
 }
 
-/// 每档的差分向量均值（384 维）。
+fn binary_expect(tier: usize) -> Vec<Trit> {
+    match tier {
+        0 => vec![Trit::Neg, Trit::Neg],
+        1 => vec![Trit::Neg, Trit::Pos],
+        _ => vec![Trit::Pos, Trit::Pos],
+    }
+}
+
 fn centroids(selected: &[(usize, &Value)], cols: usize) -> Vec<Vec<f64>> {
     let mut sums = vec![vec![0.0f64; cols]; TIERS];
     let mut counts = [0usize; TIERS];
