@@ -33,7 +33,7 @@ use trit_wspace::Trit;
 use trit_wspace::affect::Affect;
 use trit_wspace::voice::{Brief, audit, describe};
 
-const W: usize = 32;
+const W: usize = 48;
 const D: usize = 24;
 const H: usize = 64;
 const STEPS: usize = 20000;
@@ -110,9 +110,15 @@ fn load(path: &str) -> Vec<Pair> {
         if text.is_empty() {
             continue;
         }
+        // 2 字线索：句子前 2 个非标点字符，与 voice_hint 的 MLP 版一致。
+        let hint: String = text
+            .chars()
+            .filter(|ch| !"，。！？、,.!?".contains(*ch))
+            .take(2)
+            .collect();
         out.push(Pair {
             brief: brief_from(&value),
-            code: brief_code(&value),
+            code: format!("{}|{hint}", brief_code(&value)),
             text,
         });
     }
@@ -532,15 +538,14 @@ impl Attn {
 
     /// 贪心生成（带连续重复惩罚）。
     fn generate(&self, prefix: &[usize], max_len: usize) -> Vec<usize> {
-        let pad = *self.index.get(&PAD).expect("缺 PAD");
         let eos = *self.index.get(&EOS).expect("缺 EOS");
         let mut seq = prefix.to_vec();
         for _ in 0..max_len {
+            // 不补 pad：训练用的是完整序列（无 pad），生成必须与之一致。
             let start = seq.len().saturating_sub(W);
-            let mut window: Vec<usize> = vec![pad; W - (seq.len() - start)];
-            window.extend_from_slice(&seq[start..]);
+            let window: Vec<usize> = seq[start..].to_vec();
             let cache = self.forward(&window);
-            let logits = &cache.logits[W - 1];
+            let logits = &cache.logits[window.len() - 1];
             let mut ranked: Vec<usize> = (0..logits.len()).collect();
             ranked.sort_by(|a, b| logits[*b].total_cmp(&logits[*a]));
             let repeated = seq.len() >= 2
