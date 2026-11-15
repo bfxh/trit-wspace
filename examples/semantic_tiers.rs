@@ -151,14 +151,22 @@ fn main() {
         &features,
         &binary_expected,
     ));
-    // 整行重算：用感知机在这 120 个样本上直接训练 384 个符号（不是逐格搜索）
-    runs.push(run_trained(
-        "binary/trained",
-        &features,
-        &binary_expected,
-        2,
-        cols,
-    ));
+    // 整行重算：感知机训练（三种训练强度）
+    for (name, epochs, rounds) in [
+        ("binary/trained20", 20usize, 1usize),
+        ("binary/trained200", 200, 1),
+        ("binary/trained20x5", 20, 5),
+    ] {
+        runs.push(run_trained(
+            name,
+            &features,
+            &binary_expected,
+            2,
+            cols,
+            epochs,
+            rounds,
+        ));
+    }
 
     println!("\n=== 对照（评估预算统一为 {BUDGET}）===");
     println!(
@@ -875,9 +883,30 @@ fn train_rows(
     cols: usize,
     epochs: usize,
 ) -> Vec<f32> {
-    let mut weights = vec![0.0f32; rows * cols];
+    train_rows_from(
+        &vec![0.0f32; rows * cols],
+        features,
+        expected,
+        rows,
+        cols,
+        epochs,
+    )
+}
+
+/// 从给定三值权重出发继续训练（迭代「三值化 → 继续训练」用）。
+fn train_rows_from(
+    init: &[f32],
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+    rows: usize,
+    cols: usize,
+    epochs: usize,
+) -> Vec<f32> {
+    let mut weights = init.to_vec();
     for row in 0..rows {
-        let mut w = vec![0.0f64; cols];
+        let mut w: Vec<f64> = (0..cols)
+            .map(|col| f64::from(weights[row * cols + col]))
+            .collect();
         for _ in 0..epochs {
             let mut changed = false;
             for (input, want) in features.iter().zip(expected) {
@@ -914,8 +943,14 @@ fn run_trained(
     expected: &[Vec<Trit>],
     rows: usize,
     cols: usize,
+    epochs: usize,
+    rounds: usize,
 ) -> Run {
-    let mut weights = train_rows(features, expected, rows, cols, 20);
+    let mut weights = train_rows(features, expected, rows, cols, epochs);
+    // 迭代「三值化 → 继续训练」，把三值化丢掉的边界样本补回来
+    for _ in 1..rounds {
+        weights = train_rows_from(&weights, features, expected, rows, cols, epochs);
+    }
     let bias = vec![0.0f32; rows];
     let allowed: Vec<usize> = (0..cols).collect();
     let (initial, final_, steps) = greedy(
