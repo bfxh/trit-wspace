@@ -180,6 +180,25 @@ fn main() {
         &features,
         &binary_expected,
     ));
+    // 3 位编码（多数投票，零非法）：同一训练流程，对比 2 位
+    let ternary_expected: Vec<Vec<Trit>> = selected
+        .iter()
+        .map(|(tier, _)| trit_wspace::semantic_tiers::encode3(*tier).to_vec())
+        .collect();
+    let mut ternary_weights = train_rows(&features, &ternary_expected, 3, cols, 20);
+    for _ in 1..5 {
+        ternary_weights =
+            train_rows_from(&ternary_weights, &features, &ternary_expected, 3, cols, 20);
+    }
+    runs.push(run_weights(
+        "ternary3/trained20x5",
+        ternary_weights,
+        vec![0.0f32; 3],
+        3,
+        cols,
+        &features,
+        &ternary_expected,
+    ));
 
     println!("\n=== 对照（评估预算统一为 {BUDGET}）===");
     println!(

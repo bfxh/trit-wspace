@@ -72,3 +72,40 @@ pub fn matches(criterion: Criterion, expected: usize, predicted: Option<usize>) 
         Criterion::Mid => predicted == expected || expected == 1 || predicted == 1,
     }
 }
+/// 3 位编码的档位数。
+pub const TIERS3: usize = 3;
+
+/// 档位 → 3 位 trit 编码（低/中/高 = 全 `Neg` / 全 `Zero` / 全 `Pos`）。
+#[must_use]
+pub fn encode3(tier: usize) -> [Trit; 3] {
+    match tier {
+        0 => [Trit::Neg, Trit::Neg, Trit::Neg],
+        1 => [Trit::Zero, Trit::Zero, Trit::Zero],
+        _ => [Trit::Pos, Trit::Pos, Trit::Pos],
+    }
+}
+
+/// 3 位 → 档位：**多数投票**，平票取较小档。
+///
+/// 与 2 位编码的关键差别：
+/// - 27 种组合**全部有定义**（0 个非法），模型永远不会输出「无法解释」的结果；
+/// - **单比特噪声不改变档位**（另两位仍构成多数）；
+/// - 代价是多一个 trit（行数 2 → 3，训练与搜索成本 +50%）。
+#[must_use]
+pub fn decode3(bits: [Trit; 3]) -> usize {
+    let mut counts = [0usize; TIERS3];
+    for trit in bits {
+        match trit {
+            Trit::Neg => counts[0] += 1,
+            Trit::Zero => counts[1] += 1,
+            Trit::Pos => counts[2] += 1,
+        }
+    }
+    let mut best = 0usize;
+    for index in 1..TIERS3 {
+        if counts[index] > counts[best] {
+            best = index;
+        }
+    }
+    best
+}

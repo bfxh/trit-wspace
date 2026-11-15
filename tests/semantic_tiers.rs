@@ -3,7 +3,9 @@
 //! 全部是纯函数枚举：9 种 trit 组合 × 3 档 × 3 种判据，不依赖外部数据文件。
 
 use trit_wspace::Trit;
-use trit_wspace::semantic_tiers::{Criterion, TIERS, decode, encode, legalize, matches};
+use trit_wspace::semantic_tiers::{
+    Criterion, TIERS, decode, decode3, encode, encode3, legalize, matches,
+};
 
 const ALL_BITS: [[Trit; 2]; 9] = [
     [Trit::Neg, Trit::Neg],
@@ -229,5 +231,102 @@ fn legalize_can_drop_two_tiers_under_double_noise() {
         legalize(encode(2)).abs_diff(legalize([Trit::Zero, Trit::Zero])),
         2,
         "双位噪声对高档会跳两档"
+    );
+}
+
+// ==== 3 位编码（多数投票，零非法）====
+
+const ALL_TRITS: [Trit; 3] = [Trit::Neg, Trit::Zero, Trit::Pos];
+const TIERS3_ALL: [usize; 3] = [0, 1, 2];
+
+/// 18. 三档的 3 位编码两两不同。
+#[test]
+fn encode3_covers_three_tiers() {
+    let codes = [encode3(0), encode3(1), encode3(2)];
+    for i in 0..codes.len() {
+        for j in (i + 1)..codes.len() {
+            assert_ne!(codes[i], codes[j], "档位 {i} 与 {j} 编码重复");
+        }
+    }
+}
+
+/// 19. 3 位编码往返还原。
+#[test]
+fn decode3_roundtrip() {
+    for tier in TIERS3_ALL {
+        assert_eq!(decode3(encode3(tier)), tier, "档位 {tier} 往返失败");
+    }
+}
+
+/// 20. **27 种组合全部有定义**（与 2 位编码的 6 个非法形成对比）。
+#[test]
+fn decode3_defines_all_combinations() {
+    let mut seen = 0usize;
+    for left in ALL_TRITS {
+        for middle in ALL_TRITS {
+            for right in ALL_TRITS {
+                let tier = decode3([left, middle, right]);
+                assert!(tier < 3, "组合必须有定义：{left:?}/{middle:?}/{right:?}");
+                seen += 1;
+            }
+        }
+    }
+    assert_eq!(seen, 27, "应覆盖全部 27 种组合");
+}
+
+/// 21. 多数投票正确（两位压一位）。
+#[test]
+fn decode3_majority_vote() {
+    assert_eq!(decode3([Trit::Pos, Trit::Pos, Trit::Neg]), 2);
+    assert_eq!(decode3([Trit::Neg, Trit::Pos, Trit::Pos]), 2);
+    assert_eq!(decode3([Trit::Neg, Trit::Neg, Trit::Pos]), 0);
+    assert_eq!(decode3([Trit::Zero, Trit::Zero, Trit::Pos]), 1);
+}
+
+/// 22. 三票各一时取较小档（确定性 tie-break）。
+#[test]
+fn decode3_ties_go_to_lower_tier() {
+    for bits in [
+        [Trit::Neg, Trit::Zero, Trit::Pos],
+        [Trit::Neg, Trit::Pos, Trit::Zero],
+        [Trit::Zero, Trit::Neg, Trit::Pos],
+        [Trit::Zero, Trit::Pos, Trit::Neg],
+        [Trit::Pos, Trit::Neg, Trit::Zero],
+        [Trit::Pos, Trit::Zero, Trit::Neg],
+    ] {
+        assert_eq!(decode3(bits), 0, "三票各一应取低档：{bits:?}");
+    }
+}
+
+/// 23. **单比特噪声不改变档位**——这是 3 位编码相对 2 位的核心优势。
+#[test]
+fn decode3_single_bit_noise_tolerant() {
+    for tier in TIERS3_ALL {
+        let bits = encode3(tier);
+        for slot in 0..3 {
+            for replacement in ALL_TRITS {
+                if replacement == bits[slot] {
+                    continue;
+                }
+                let mut noisy = bits;
+                noisy[slot] = replacement;
+                assert_eq!(
+                    decode3(noisy),
+                    tier,
+                    "单比特噪声不该改变档位：tier={tier} {noisy:?}"
+                );
+            }
+        }
+    }
+}
+
+/// 24. 已知局限：**双比特**同向噪声会把低档推成高档（2 位变成多数）。
+#[test]
+fn decode3_double_noise_can_shift_two_tiers() {
+    assert_eq!(decode3([Trit::Pos, Trit::Pos, Trit::Neg]), 2);
+    assert_eq!(
+        decode3(encode3(0)).abs_diff(decode3([Trit::Pos, Trit::Pos, Trit::Neg])),
+        2,
+        "双比特噪声对低档会跳两档"
     );
 }
