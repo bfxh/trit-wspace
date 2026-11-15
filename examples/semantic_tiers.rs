@@ -118,6 +118,17 @@ fn main() {
             &gains[..k.min(gains.len())],
         ));
     }
+    // 复合提议：同一行内**同时改两个 trit**（top-16 列两两组合）
+    let mut weights = binary_weights.clone();
+    runs.push(run_binary_pair(
+        "binary/pair16",
+        &mut weights,
+        2,
+        cols,
+        &features,
+        &binary_expected,
+        &gains[..16.min(gains.len())],
+    ));
 
     println!("\n=== 对照（评估预算统一为 {BUDGET}）===");
     println!(
@@ -444,4 +455,112 @@ fn sign_of(value: f32) -> Trit {
     } else {
         Trit::Zero
     }
+}
+
+/// 复合提议：同一行内同时改两个 trit（`allowed` 两两组合 × 9 种取值）。
+fn run_binary_pair(
+    name: &str,
+    weights: &mut [f32],
+    rows: usize,
+    cols: usize,
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+    allowed: &[usize],
+) -> Run {
+    let bias = vec![0.0f32; rows];
+    let k = allowed.len();
+    // 每步评估数：单点 k×2 + 双点 C(k,2)×9（按行计）
+    let per_step = rows * (k * 2 + k * (k - 1) / 2 * 9);
+    let max_steps = (BUDGET / per_step.max(1)).max(1);
+    let (initial, final_, steps) = greedy_pair(
+        weights, &bias, rows, cols, features, expected, allowed, max_steps,
+    );
+    let trits: Vec<i8> = weights.iter().map(|&value| value as i8).collect();
+    Run {
+        name: name.to_string(),
+        rows,
+        cols_used: k,
+        candidates: per_step,
+        steps,
+        initial,
+        final_,
+        library_loss: library_loss(&trits, &bias, rows, cols, features, expected),
+    }
+}
+
+/// 每步同时考虑「单点」与「双点（同一行两列）」，取失配最低者。
+///
+/// 参数确实多：这是实验脚本，`(weights, bias, rows, cols, features, expected, allowed)`
+/// 就是「一个带约束的搜索问题」的全部输入，打包成结构体反而更难读。
+#[allow(clippy::too_many_arguments)]
+fn greedy_pair(
+    weights: &mut [f32],
+    bias: &[f32],
+    rows: usize,
+    cols: usize,
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+    allowed: &[usize],
+    max_steps: usize,
+) -> (usize, usize, usize) {
+    let initial = total_wrong(weights, bias, rows, cols, features, expected);
+    let mut current = initial;
+    let mut steps = 0usize;
+    for _ in 0..max_steps {
+        let mut best_edits: Vec<(usize, usize, f32)> = Vec::new();
+        let mut best_wrong = current;
+        // 单点候选
+        for row in 0..rows {
+            for &col in allowed {
+                let original = weights[row * cols + col];
+                for to in [-1.0f32, 0.0, 1.0] {
+                    if to == original {
+                        continue;
+                    }
+                    weights[row * cols + col] = to;
+                    let wrong = total_wrong(weights, bias, rows, cols, features, expected);
+                    weights[row * cols + col] = original;
+                    if wrong < best_wrong {
+                        best_wrong = wrong;
+                        best_edits = vec![(row, col, to)];
+                    }
+                }
+            }
+        }
+        // 双点候选（同一行内两列）
+        for row in 0..rows {
+            for i in 0..allowed.len() {
+                for j in (i + 1)..allowed.len() {
+                    let (left, right) = (allowed[i], allowed[j]);
+                    let (left_old, right_old) =
+                        (weights[row * cols + left], weights[row * cols + right]);
+                    for left_to in [-1.0f32, 0.0, 1.0] {
+                        for right_to in [-1.0f32, 0.0, 1.0] {
+                            if left_to == left_old && right_to == right_old {
+                                continue;
+                            }
+                            weights[row * cols + left] = left_to;
+                            weights[row * cols + right] = right_to;
+                            let wrong = total_wrong(weights, bias, rows, cols, features, expected);
+                            weights[row * cols + left] = left_old;
+                            weights[row * cols + right] = right_old;
+                            if wrong < best_wrong {
+                                best_wrong = wrong;
+                                best_edits = vec![(row, left, left_to), (row, right, right_to)];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if best_edits.is_empty() {
+            break;
+        }
+        for (row, col, to) in &best_edits {
+            weights[row * cols + col] = *to;
+        }
+        current = best_wrong;
+        steps += 1;
+    }
+    (initial, current, steps)
 }
