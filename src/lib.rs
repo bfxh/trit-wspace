@@ -40,6 +40,7 @@
 //!   补丁是稳定的 JSON 线格式（`version=1`），模型可以直接生成、人工可以逐条审。
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
+pub mod affect;
 pub mod agree;
 pub mod analyze;
 pub mod artifact_shard;
@@ -91,6 +92,7 @@ pub mod localize;
 pub mod manifest;
 pub mod mcp;
 mod mcp_tools;
+pub mod memory;
 pub mod merge;
 pub mod net;
 pub mod neuro_check;
