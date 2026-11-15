@@ -80,3 +80,43 @@ fn sample_count_mismatch_is_rejected() {
     let error = fingerprint::check(&net, &other, &saved, 16).expect_err("样本数不一致必须报错");
     assert!(format!("{error}").contains("样本数不一致"), "{error}");
 }
+
+/// 指纹与行为签名必须**跨机器、跨编译**稳定：这里是硬编码钉子。
+///
+/// 两者都是纯整数 FNV-1a 64（不读浮点、不依赖 HashMap 迭代序、不做端序转换），
+/// 所以同一份代码 + 同一个挑战集在任何平台上都必须等于这两个常量。
+/// 如果哪天改了哈希算法或挑战集构造，这两个断言会先炸——那正是有意的。
+/// 外部比对可用 `cargo run --release --example fingerprint_pin`。
+#[test]
+fn digest_and_signature_are_pinned() {
+    let net = xor_net();
+    let oracle = xor_oracle();
+    let saved = fingerprint::emit(&net, &oracle).expect("emit");
+    assert_eq!(saved.samples, 4);
+    assert_eq!(
+        saved.digest, 0x4268_5a1a_a8fb_9c91,
+        "digest 是审计/分片的身份依据，改算法必须同步改这个钉子"
+    );
+    let signature = trit_wspace::oracle::Behavior::of(&net, &oracle)
+        .expect("behavior")
+        .signature();
+    assert_eq!(
+        signature, 0x929e_e6bb_79c0_5735,
+        "Behavior::signature 同样必须跨平台稳定"
+    );
+    assert_ne!(
+        saved.digest, signature,
+        "两者是不同的哈希域（digest 每行加分隔，signature 带行长度）"
+    );
+}
+
+/// 同进程重复发射必须逐位相同（确定性的最弱形式，跨进程由上面的钉子覆盖）。
+#[test]
+fn fingerprint_is_stable_across_runs() {
+    let net = xor_net();
+    let oracle = xor_oracle();
+    let first = fingerprint::emit(&net, &oracle).expect("emit");
+    let second = fingerprint::emit(&net, &oracle).expect("emit");
+    assert_eq!(first, second, "重复发射必须逐位相同");
+    assert_eq!(first.digest, second.digest);
+}

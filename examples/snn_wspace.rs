@@ -29,8 +29,9 @@ impl Lif {
                     continue;
                 }
                 let mut s = v[i] - v[i] / 4 + input[i];
-                for j in 0..self.n {
-                    s += i32::from(self.w[i * self.n + j]) * v[j].signum();
+                let row = &self.w[i * self.n..(i + 1) * self.n];
+                for (weight, potential) in row.iter().zip(&v) {
+                    s += i32::from(*weight) * potential.signum();
                 }
                 v[i] = s;
                 if s >= self.th {
