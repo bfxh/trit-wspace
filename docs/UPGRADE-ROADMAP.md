@@ -89,3 +89,20 @@ BioWSP 把权重空间编程用到 EEG / ECG。`trit-wspace` 的 `Oracle` 是「
 
 **2.1（LLM 提议 → 库验证）+ 2.6（复合工具）**：两者都不动模型结构，能直接借用外部
 LLM 的提议能力，同时用 trit-wspace 的穷举与回滚兜底——这正是「比 158 turns 便宜」的路径。
+
+## 5. 实施状态（2026-11-15）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| 2.1 LLM 提议 → 库验证 | **已完成** | `wsp_propose_score`：批量外部提议的接受率 + 与穷举 `repair` 的一致率（`eaf900b`）。底座 `wsp_apply_candidate` 原本就在做「提议 → 验证 → 回滚」 |
+| 2.2 行为指纹代替穷举 | **已覆盖，无需新代码** | `Oracle` 本身就是「有界验证集」（inputs + outputs）；大模型用**采样集**构造即可，`exact` / `loss` / `signature` 直接落在采样集上。这条是实现路线里本来就有的机制 |
+| 2.3 位级 patch 原语 | **未做（判定价值有限）** | 三值权重里 trit 已是最小单位；`Edit::SetScale` 已覆盖 scale 这个「行为不变」自由度。位级编辑在三值语义下没有额外含义（Tree-Ising 编辑 f32 的位，与 trit 语义不同） |
+| 2.4 序列级后置条件 | **已完成** | `Behavior::max_run()`：输出序列的最大连续重复长度，reasoning loop 的检测原语（`322e6ef`） |
+| 2.5 领域适配层 | **已完成** | `domain::{tritize, waveform, windows}`：波形 → Trit 序列 + 滑窗 → `Oracle`（`04966d0`） |
+| 2.6 复合工具降 agent 成本 | **已完成** | `wsp_fix`：read + repair + verify + journal 一次调用（`b9c6046`） |
+
+**验证面**：MCP 工具 33 → 37，`mcp` 测试 22/22；`domain` 4/4；`oracle::max_run` 5/5；
+lib 层 `cargo clippy -D warnings` 零告警。
+
+**未兑现的一条**：2.1 的接受率目前只有工具，还没有在**真实外部提议**上跑过读数
+（建议用 `classifier_sts_*` 的错分样本当提议集，跑一次 `wsp_propose_score`）。
