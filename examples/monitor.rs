@@ -7,6 +7,7 @@
 use trit_wspace::Trit;
 use trit_wspace::affect::Affect;
 use trit_wspace::cycle::{Cycle, Finding};
+use trit_wspace::motive::Action;
 
 const P: Trit = Trit::Pos;
 const N: Trit = Trit::Neg;
@@ -66,6 +67,19 @@ fn main() {
     let again = cycle.self_check();
     report("撤销并滑过窗口后", &cycle, &again);
 
+    println!("\n=== 4. 报警让「什么都不做」变贵 ===");
+    let view = cycle.view();
+    let rest = cycle
+        .propose()
+        .into_iter()
+        .find(|proposal| proposal.action == Action::Reflect)
+        .expect("Reflect 总在候选里");
+    println!(
+        "  报警 {} 条｜「什么都不做」的收益：{:+.2}",
+        view.alarms, rest.gain
+    );
+    println!("  （没有报警时它是 0.00——有问题还歇着，是要付代价的）");
+
     // 可复跑断言
     assert!(
         stuck.iter().any(|finding| finding.channel == "coverage"),
@@ -79,5 +93,6 @@ fn main() {
         again.iter().any(|finding| finding.channel == "coverage"),
         "撤销并滑过窗口后应重新报：{again:?}"
     );
-    println!("\n→ 三条断言成立");
+    assert!(rest.gain < 0.0, "报警时歇着是负收益：{rest:?}");
+    println!("\n→ 四条断言成立");
 }

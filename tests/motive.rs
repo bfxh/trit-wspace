@@ -4,8 +4,8 @@
 //! 所以必须被测试钉住——换一个数，行为就会变，测试要立刻报警。
 
 use trit_wspace::motive::{
-    Action, EXPLAIN_COST, EXPLAIN_GAIN, OBSERVE_COST, OBSERVE_DISCOUNT, Proposal, SEEN_DISCOUNT,
-    SPEAK_COST, View, propose,
+    ALARM_COST, Action, EXPLAIN_COST, EXPLAIN_GAIN, OBSERVE_COST, OBSERVE_DISCOUNT, Proposal,
+    SEEN_DISCOUNT, SPEAK_COST, View, propose,
 };
 
 fn choose(view: &View) -> Proposal {
@@ -22,6 +22,7 @@ fn first_step_must_look() {
         state_seen: false,
         ambivalence: 0.0,
         unexplained: 0.0,
+        alarms: 0,
     };
     assert_eq!(choose(&view).action, Action::Observe);
 }
@@ -36,6 +37,7 @@ fn blindness_outweighs_speaking() {
         state_seen: false,
         ambivalence: 0.0,
         unexplained: 0.0,
+        alarms: 0,
     };
     let proposal = choose(&view);
     assert_eq!(proposal.action, Action::Observe);
@@ -53,6 +55,7 @@ fn partially_blind_seen_state_still_prefers_speaking() {
         state_seen: true,
         ambivalence: 0.0,
         unexplained: 0.0,
+        alarms: 0,
     };
     let proposal = choose(&view);
     assert_eq!(proposal.action, Action::Speak(0));
@@ -73,6 +76,7 @@ fn full_blindness_keeps_observing_even_if_state_seen() {
         state_seen: true,
         ambivalence: 0.0,
         unexplained: 0.0,
+        alarms: 0,
     };
     let proposal = choose(&view);
     assert_eq!(proposal.action, Action::Observe, "{proposal:?}");
@@ -91,6 +95,7 @@ fn nothing_to_do_means_rest() {
         state_seen: true,
         ambivalence: 0.0,
         unexplained: 0.0,
+        alarms: 0,
     };
     assert_eq!(choose(&view).action, Action::Reflect);
 }
@@ -105,6 +110,7 @@ fn observing_without_blindness_costs_more_than_resting() {
         state_seen: false,
         ambivalence: 0.0,
         unexplained: 0.0,
+        alarms: 0,
     };
     let proposals = propose(&view);
     let observe = proposals
@@ -123,8 +129,9 @@ fn proposals_are_sorted_by_gain_and_always_non_empty() {
         ignorance: 2,
         first_unknown: Some(1),
         state_seen: false,
-        ambivalence: 0.0,
-        unexplained: 0.0,
+        ambivalence: 0.5,
+        unexplained: 0.5,
+        alarms: 0,
     };
     let proposals = propose(&view);
     assert_eq!(proposals.len(), 5, "看、说、解释、解决、不动五者都在");
@@ -152,6 +159,7 @@ fn every_proposal_carries_a_rationale() {
         state_seen: false,
         ambivalence: 0.0,
         unexplained: 0.0,
+        alarms: 0,
     };
     for proposal in propose(&view) {
         assert!(!proposal.rationale.is_empty(), "{proposal:?}");
@@ -186,6 +194,7 @@ fn choice_is_deterministic() {
         state_seen: false,
         ambivalence: 0.0,
         unexplained: 0.0,
+        alarms: 0,
     };
     assert_eq!(propose(&view), propose(&view));
 }
@@ -200,12 +209,14 @@ fn resolve_is_a_loss_without_conflict() {
         state_seen: true,
         ambivalence: 0.0,
         unexplained: 0.0,
+        alarms: 0,
     };
-    let resolve = propose(&view)
-        .into_iter()
-        .find(|proposal| proposal.action == Action::Resolve)
-        .expect("Resolve 总在候选里");
-    assert!(resolve.gain < 0.0, "没有矛盾，承认一边只会丢信息");
+    assert!(
+        !propose(&view)
+            .iter()
+            .any(|proposal| proposal.action == Action::Resolve),
+        "没有未解释的矛盾，取舍根本不是选项"
+    );
     assert_eq!(choose(&view).action, Action::Reflect);
 }
 
@@ -219,6 +230,7 @@ fn heavy_ambivalence_prefers_explaining() {
         state_seen: true,
         ambivalence: 1.0,
         unexplained: 1.0,
+        alarms: 0,
     };
     let proposal = choose(&view);
     assert_eq!(proposal.action, Action::Explain, "{proposal:?}");
@@ -239,13 +251,14 @@ fn explained_ambivalence_stops_resolving() {
         state_seen: true,
         ambivalence: 1.0,
         unexplained: 0.0,
+        alarms: 0,
     };
-    let proposals = propose(&view);
-    let resolve = proposals
-        .iter()
-        .find(|proposal| proposal.action == Action::Resolve)
-        .expect("Resolve 总在候选里");
-    assert!(resolve.gain < 0.0, "已解释的矛盾不该急着取舍：{resolve:?}");
+    assert!(
+        !propose(&view)
+            .iter()
+            .any(|proposal| proposal.action == Action::Resolve),
+        "已解释的矛盾不该急着取舍——它根本不在候选里"
+    );
     assert_eq!(choose(&view).action, Action::Reflect, "什么都不用做");
 }
 
@@ -259,6 +272,37 @@ fn mild_ambivalence_loses_to_speaking() {
         state_seen: true,
         ambivalence: 1.0 / 3.0,
         unexplained: 1.0 / 3.0,
+        alarms: 0,
     };
     assert_eq!(choose(&view).action, Action::Speak(0), "轻度矛盾可以忍");
+}
+
+/// 13. 有报警时，「什么都不做」不再是零成本。
+#[test]
+fn alarms_make_resting_costly() {
+    let quiet = View {
+        blind: 0,
+        ignorance: 0,
+        first_unknown: None,
+        state_seen: true,
+        ambivalence: 0.0,
+        unexplained: 0.0,
+        alarms: 0,
+    };
+    let noisy = View { alarms: 3, ..quiet };
+    let rest = |view: &View| {
+        propose(view)
+            .into_iter()
+            .find(|proposal| proposal.action == Action::Reflect)
+            .expect("Reflect 总在候选里")
+            .gain
+    };
+    assert_eq!(rest(&quiet), 0.0, "没有报警时，歇着是零成本");
+    assert!(rest(&noisy) < 0.0, "有报警还歇着就是亏的");
+    assert!((rest(&noisy) - -(3.0 * ALARM_COST)).abs() < 1e-9);
+    assert_ne!(
+        choose(&noisy).action,
+        Action::Reflect,
+        "有报警就没法安心歇着"
+    );
 }

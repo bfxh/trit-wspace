@@ -64,6 +64,9 @@ pub const EXPLAIN_GAIN: f64 = 2.5;
 /// 解释的代价（挂一个解释比直接丢掉一侧便宜，但仍然不是免费的）。
 pub const EXPLAIN_COST: f64 = 0.1;
 
+/// 每一条未处理的报警，都会让「什么都不做」变得更贵。
+pub const ALARM_COST: f64 = 0.2;
+
 /// 世界：它只能回答「这一拍你看到什么」，不替它决定看什么。
 pub trait World {
     /// 世界的一拍：这一拍测到的感受、观测模式、标签。
@@ -137,6 +140,8 @@ pub struct View {
     pub ambivalence: f64,
     /// 其中**还未被解释**的部分（0..=1）——已解释的矛盾不该急着取舍。
     pub unexplained: f64,
+    /// 自我监视当前报了几条警——有未处理的问题时，「什么都不做」不再免费。
+    pub alarms: usize,
 }
 
 /// 给所有候选动作打分，按收益降序返回。
@@ -155,25 +160,21 @@ pub fn propose(view: &View) -> Vec<Proposal> {
         });
     }
 
-    proposals.push(Proposal {
-        action: Action::Explain,
-        gain: view.unexplained * EXPLAIN_GAIN - EXPLAIN_COST,
-        rationale: if view.unexplained > 0.0 {
-            "有维度在互相拉扯，给它一个解释比丢掉一侧更好"
-        } else {
-            "没有未解释的矛盾，解释也无从谈起"
-        },
-    });
+    // 没有未解释的矛盾时，「解释」和「取舍」根本不是选项——
+    // 让它们留在候选里、只给个负收益，会导致「报警时去解释一个不存在的矛盾」。
+    if view.unexplained > 0.0 {
+        proposals.push(Proposal {
+            action: Action::Explain,
+            gain: view.unexplained * EXPLAIN_GAIN - EXPLAIN_COST,
+            rationale: "有维度在互相拉扯，给它一个解释比丢掉一侧更好",
+        });
 
-    proposals.push(Proposal {
-        action: Action::Resolve,
-        gain: view.unexplained * RESOLVE_GAIN - RESOLVE_COST,
-        rationale: if view.unexplained > 0.0 {
-            "矛盾还没被理解，只能先承认一边把它压下去"
-        } else {
-            "没有未解释的矛盾，取舍只会白白丢信息"
-        },
-    });
+        proposals.push(Proposal {
+            action: Action::Resolve,
+            gain: view.unexplained * RESOLVE_GAIN - RESOLVE_COST,
+            rationale: "矛盾还没被理解，只能先承认一边把它压下去",
+        });
+    }
 
     let (gain, rationale) = if view.blind == 0 {
         (-OBSERVE_COST, "眼下没有盲区，看一眼纯粹是花钱")
@@ -196,8 +197,12 @@ pub fn propose(view: &View) -> Vec<Proposal> {
 
     proposals.push(Proposal {
         action: Action::Reflect,
-        gain: 0.0,
-        rationale: "什么都不做，不确定性不增不减",
+        gain: -(view.alarms as f64 * ALARM_COST),
+        rationale: if view.alarms == 0 {
+            "什么都不做，不确定性不增不减"
+        } else {
+            "明知有报警还歇着，是有代价的"
+        },
     });
 
     proposals.sort_by(|left, right| {

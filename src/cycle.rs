@@ -447,6 +447,7 @@ impl Cycle {
                 .is_some_and(|truth| self.predictor.seen(truth).unwrap_or(false)),
             ambivalence: self.blend.ambivalence(),
             unexplained: self.blend.unexplained(),
+            alarms: self.self_check().len(),
         }
     }
 
