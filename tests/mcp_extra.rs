@@ -4,7 +4,7 @@
 //! 每条测试结束时删除。
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use trit_wspace::mcp::Mcp;
@@ -68,7 +68,7 @@ fn workdir(tag: &str) -> PathBuf {
 }
 
 /// 把绝对路径转成相对 cwd 的形式（`confined` 只放行工作区内的路径）。
-fn rel(path: &PathBuf) -> String {
+fn rel(path: &Path) -> String {
     let cwd = std::env::current_dir().expect("cwd");
     let stripped = path.strip_prefix(&cwd).expect("path 必须在 cwd 内");
     stripped.to_string_lossy().replace('\\', "/")
