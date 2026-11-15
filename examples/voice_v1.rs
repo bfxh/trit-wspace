@@ -26,7 +26,7 @@ use std::fs;
 use serde_json::Value;
 use trit_wspace::Trit;
 use trit_wspace::affect::Affect;
-use trit_wspace::voice::{Brief, Template, Voice, audit, describe};
+use trit_wspace::voice::{Brief, Issue, Template, Voice, audit, describe};
 
 const W: usize = 48;
 const D: usize = 16;
@@ -119,6 +119,25 @@ fn load(path: &str) -> Vec<Pair> {
     out
 }
 
+/// 解码策略——同一模型下比较「重复是解码问题还是容量问题」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decode {
+    /// 贪心 + 连续两同取次优（之前那版）。
+    Greedy,
+    /// 贪心 + 3-gram 惩罚：把「会凑出已出现过的三元组」的候选压低。
+    Penalized,
+    /// 温度采样 + top-k，打破确定性循环。
+    Sample,
+}
+
+/// 这个三元组是否已经在生成的序列里出现过。
+fn trigram_seen(seq: &[usize], a: usize, b: usize, c: usize) -> bool {
+    if seq.len() < 3 {
+        return false;
+    }
+    (0..=seq.len() - 3).any(|i| seq[i] == a && seq[i + 1] == b && seq[i + 2] == c)
+}
+
 struct Lm {
     vocab: Vec<char>,
     index: HashMap<char, usize>,
@@ -167,7 +186,11 @@ fn xorshift(state: &mut u64) -> f32 {
 impl Lm {
     fn new(vocab: Vec<char>) -> Self {
         let v = vocab.len();
-        let index = vocab.iter().enumerate().map(|(i, ch)| (*ch, i)).collect();
+        let index = vocab
+            .iter()
+            .enumerate()
+            .map(|(i, ch)| (*ch, i))
+            .collect();
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut scale = |count: usize| {
             (0..count)
@@ -244,22 +267,14 @@ impl Lm {
         window
     }
 
-    fn generate(&self, prefix: &[usize], max_len: usize) -> Vec<usize> {
+    fn generate(&self, prefix: &[usize], max_len: usize, mode: Decode) -> Vec<usize> {
         let pad = *self.index.get(&PAD).expect("缺 PAD");
         let eos = *self.index.get(&EOS).expect("缺 EOS");
         let mut seq = prefix.to_vec();
+        let mut rng = 0x5EED_1234u64;
         for _ in 0..max_len {
             let (_, _, logits) = self.forward(&Self::window_of(&seq, pad));
-            let mut ranked: Vec<usize> = (0..logits.len()).collect();
-            ranked.sort_by(|left, right| logits[*right].total_cmp(&logits[*left]));
-            let repeated = seq.len() >= 2
-                && seq[seq.len() - 1] == seq[seq.len() - 2]
-                && seq[seq.len() - 1] == ranked[0];
-            let best = if repeated {
-                ranked.get(1).copied().unwrap_or(ranked[0])
-            } else {
-                ranked[0]
-            };
+            let best = self.next_token(&logits, &seq, mode, &mut rng);
             if best == eos {
                 break;
             }
@@ -267,13 +282,87 @@ impl Lm {
         }
         seq[prefix.len()..].to_vec()
     }
+
+    /// 按解码策略选下一个字符。
+    fn next_token(&self, logits: &[f32], seq: &[usize], mode: Decode, rng: &mut u64) -> usize {
+        match mode {
+            Decode::Greedy => {
+                let mut ranked: Vec<usize> = (0..logits.len()).collect();
+                ranked.sort_by(|left, right| logits[*right].total_cmp(&logits[*left]));
+                let repeated = seq.len() >= 2
+                    && seq[seq.len() - 1] == seq[seq.len() - 2]
+                    && seq[seq.len() - 1] == ranked[0];
+                if repeated {
+                    ranked.get(1).copied().unwrap_or(ranked[0])
+                } else {
+                    ranked[0]
+                }
+            }
+            Decode::Penalized => {
+                // 把「会凑出已出现过的 3-gram」的候选压低，再按贪心选。
+                let mut adjusted = logits.to_vec();
+                if seq.len() >= 2 {
+                    let a = seq[seq.len() - 2];
+                    let b = seq[seq.len() - 1];
+                    for (c, slot) in adjusted.iter_mut().enumerate() {
+                        if trigram_seen(seq, a, b, c) {
+                            *slot -= 2.5;
+                        }
+                    }
+                }
+                let mut ranked: Vec<usize> = (0..adjusted.len()).collect();
+                ranked.sort_by(|left, right| adjusted[*right].total_cmp(&adjusted[*left]));
+                let repeated = seq.len() >= 2
+                    && seq[seq.len() - 1] == seq[seq.len() - 2]
+                    && seq[seq.len() - 1] == ranked[0];
+                if repeated {
+                    ranked.get(1).copied().unwrap_or(ranked[0])
+                } else {
+                    ranked[0]
+                }
+            }
+            Decode::Sample => {
+                let mut ranked: Vec<usize> = (0..logits.len()).collect();
+                ranked.sort_by(|left, right| logits[*right].total_cmp(&logits[*left]));
+                let top = 20.min(ranked.len());
+                let max = logits[ranked[0]];
+                let temperature = 0.8f32;
+                let mut probs = Vec::with_capacity(top);
+                let mut total = 0.0f32;
+                for id in ranked.iter().take(top) {
+                    let weight = ((logits[*id] - max) / temperature).exp();
+                    total += weight;
+                    probs.push(weight);
+                }
+                let mut cut = (xorshift(rng) + 1.0) * 0.5 * total;
+                for (offset, weight) in probs.iter().enumerate() {
+                    cut -= weight;
+                    if cut <= 0.0 {
+                        return ranked[offset];
+                    }
+                }
+                ranked[0]
+            }
+        }
+    }
 }
+
+/// 一次解码对照的结果：名字、通过数、各规则失败次数、失败样例。
+type DecodeReport<'a> = (
+    &'a str,
+    usize,
+    HashMap<&'static str, usize>,
+    Vec<(String, String, Vec<Issue>)>,
+);
 
 fn main() {
     let pairs = load("data/s1.jsonl");
     let split = pairs.len().saturating_sub(VALID);
     let (train, valid) = pairs.split_at(split);
-    assert!(!valid.is_empty(), "没有验证样本，V1 无法判定——空集不算通过");
+    assert!(
+        !valid.is_empty(),
+        "没有验证样本，V1 无法判定——空集不算通过"
+    );
     println!("=== V1：模型能不能过 C1–C6 ===");
     println!(
         "  训练 {} 条｜验证 {} 条｜模型 窗口 {W} × 隐层 {H}",
@@ -398,30 +487,39 @@ fn main() {
         }
     }
 
-    // 验证集：逐条生成 → 跑验收器。
-    let mut passed = 0usize;
-    let mut by_code: HashMap<&'static str, usize> = HashMap::new();
-    let mut samples = Vec::new();
-    for pair in valid {
-        let mut prefix = vec![bos];
-        for ch in pair.code.chars() {
-            if let Some(id) = lm.index.get(&ch) {
-                prefix.push(*id);
+    // 验证集：同一个模型，三种解码各跑一遍验收器。
+    let modes = [
+        ("贪心", Decode::Greedy),
+        ("贪心+3gram惩罚", Decode::Penalized),
+        ("采样 temp0.8 top-k20", Decode::Sample),
+    ];
+    let mut report: Vec<DecodeReport> = Vec::new();
+    for (name, mode) in modes {
+        let mut passed = 0usize;
+        let mut by_code: HashMap<&'static str, usize> = HashMap::new();
+        let mut samples = Vec::new();
+        for pair in valid {
+            let mut prefix = vec![bos];
+            for ch in pair.code.chars() {
+                if let Some(id) = lm.index.get(&ch) {
+                    prefix.push(*id);
+                }
+            }
+            prefix.push(sep);
+            let text = lm.decode(&lm.generate(&prefix, MAX_GEN, mode));
+            let issues = audit(&pair.brief, Some(&text));
+            if issues.is_empty() {
+                passed += 1;
+            } else {
+                for issue in &issues {
+                    *by_code.entry(issue.code).or_insert(0) += 1;
+                }
+            }
+            if samples.len() < 2 {
+                samples.push((pair.text.clone(), text, issues));
             }
         }
-        prefix.push(sep);
-        let text = lm.decode(&lm.generate(&prefix, MAX_GEN));
-        let issues = audit(&pair.brief, Some(&text));
-        if issues.is_empty() {
-            passed += 1;
-        } else {
-            for issue in &issues {
-                *by_code.entry(issue.code).or_insert(0) += 1;
-            }
-        }
-        if samples.len() < 3 {
-            samples.push((pair.text.clone(), text, issues));
-        }
+        report.push((name, passed, by_code, samples));
     }
 
     // 基线：模板嘴（它必须 100% 通过）。
@@ -435,35 +533,43 @@ fn main() {
     println!("\n=== 读数 ===");
     println!("  训练 loss：{first:.4} → {last:.4}");
     println!(
-        "  验收通过：{passed}/{}（{:.1}%）",
-        valid.len(),
-        passed as f64 / valid.len().max(1) as f64 * 100.0
-    );
-    println!(
         "  Template 基线：{template_passed}/{}（{:.1}%）",
         valid.len(),
         template_passed as f64 / valid.len().max(1) as f64 * 100.0
     );
-    let mut codes: Vec<&&str> = by_code.keys().collect();
-    codes.sort();
-    for code in codes {
-        println!("  {code} 失败 {} 次", by_code[code]);
-    }
-    println!("\n  失败样例：");
-    for (want, got, issues) in &samples {
-        println!("    目标：{want}");
-        println!("    生成：{got}");
-        println!("    违规：{issues:?}");
+
+    for (name, passed, by_code, samples) in &report {
+        println!(
+            "\n  {name}：{passed}/{}（{:.1}%）",
+            valid.len(),
+            *passed as f64 / valid.len().max(1) as f64 * 100.0
+        );
+        let mut codes: Vec<&&str> = by_code.keys().collect();
+        codes.sort();
+        for code in codes {
+            println!("    {code} 失败 {} 次", by_code[code]);
+        }
+        for (want, got, issues) in samples {
+            println!("    目标：{want}");
+            println!("    生成：{got}");
+            println!("    违规：{issues:?}");
+        }
     }
 
     // V1 的判据：验证集必须全部通过。当前预期过不了——如实退出，不假装。
-    if passed == valid.len() {
-        println!("\n→ V1 达成：验证集全部通过 C1–C6");
-    } else {
-        println!(
-            "\n→ V1 未达成：{passed}/{} 通过（差 {} 条）",
+    match report
+        .iter()
+        .max_by_key(|(_, passed, _, _)| *passed)
+        .map(|(name, passed, _, _)| (*name, *passed))
+    {
+        Some((name, passed)) if passed == valid.len() => {
+            println!("\n→ V1 达成：{name} 全部通过 C1–C6");
+        }
+        Some((name, passed)) => println!(
+            "\n→ V1 未达成：最好的「{name}」{passed}/{}（差 {} 条）",
             valid.len(),
-            valid.len() - passed
-        );
+            valid.len().saturating_sub(passed)
+        ),
+        None => println!("\n→ 没有可用的解码策略"),
     }
 }
