@@ -54,6 +54,7 @@ pub mod attention_multi;
 pub mod attention_position;
 pub mod attribution;
 pub mod audit;
+pub mod blend;
 pub mod capability;
 pub mod causal_trace;
 pub mod certify;
