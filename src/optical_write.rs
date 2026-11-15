@@ -1,0 +1,141 @@
+//! 光学写入协议：三值目标 → 控制电压 → 带串扰/噪声的读回。
+//!
+//! 判据（`docs/DIRECTIONS-OPTICAL-SNN.md` §1.2 的 1 与 4）：
+//! - **写入协议**：电压 = 相位 / gain，校准误差在阈值内时写入可逐位还原；
+//! - **串扰预算**：相邻通道耦合 `c` 必须 < 0.5（相位桶间距 π 的一半），
+//!   再留噪声余量后取 **< 0.25** 为工程档。
+
+use crate::optical::OpticalDevice;
+
+/// 写入协议：电压 ↔ 相位，外加相邻通道串扰。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WriteProtocol {
+    /// 相位 / 电压斜率（rad/V），由器件标定给出。
+    pub gain: f64,
+    /// 相邻通道串扰系数（0 表示无耦合）。
+    pub crosstalk: f64,
+}
+
+impl WriteProtocol {
+    /// 按标定斜率与串扰新建。
+    #[must_use]
+    pub const fn new(gain: f64, crosstalk: f64) -> Self {
+        Self { gain, crosstalk }
+    }
+
+    /// 串扰的硬上限：相位桶间距 π 的一半。
+    pub const MAX_CROSSTALK: f64 = 0.5;
+
+    /// 三值目标 → 理想相位。
+    #[must_use]
+    pub fn target_phase(q: i8) -> f64 {
+        OpticalDevice::encode(q).0
+    }
+
+    /// 理想相位 → 控制电压。
+    #[must_use]
+    pub fn voltage(&self, q: i8) -> f64 {
+        Self::target_phase(q) / self.gain
+    }
+
+    /// 写入后读回：目标相位受邻通道串扰与相位噪声影响。
+    ///
+    /// `neighbor` 是相邻通道的目标三值；`phase_noise` 是相位域噪声（弧度）。
+    #[must_use]
+    pub fn write_readback(&self, q: i8, neighbor: i8, phase_noise: f64) -> i8 {
+        let target = Self::target_phase(q);
+        let nb = Self::target_phase(neighbor);
+        let coupled = target + self.crosstalk * (nb - target) + phase_noise;
+        OpticalDevice::decode(coupled, if q == 0 { 0.0 } else { 1.0 })
+    }
+
+    /// 串扰是否在工程档内（< 0.25）。
+    #[must_use]
+    pub fn crosstalk_ok(&self) -> bool {
+        self.crosstalk.abs() < 0.25
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::optical::{noise, CUTOFF, PHASE_NEG};
+
+    /// 判据：无串扰、无噪声时，电压写回逐位还原。
+    #[test]
+    fn write_protocol_roundtrips_without_impairment() {
+        let p = WriteProtocol::new(2.0, 0.0);
+        for q in [1i8, -1] {
+            let v = p.voltage(q);
+            let phase = v * p.gain;
+            assert_eq!(OpticalDevice::decode(phase, 1.0), q, "q={q}");
+        }
+    }
+
+    /// 判据：校准斜率有 5% 误差时，三值仍可判等（判决只依赖相位桶）。
+    #[test]
+    fn write_protocol_tolerates_gain_error() {
+        let nominal = WriteProtocol::new(2.0, 0.0);
+        let actual_gain = 2.0 * 1.05;
+        for q in [1i8, -1] {
+            let v = nominal.voltage(q);
+            let phase = v * actual_gain; // 实际斜率偏 5%
+            assert_eq!(OpticalDevice::decode(phase, 1.0), q, "q={q}");
+        }
+    }
+
+    /// 判据：串扰 < 0.25 时，所有「目标/邻」组合读回都正确。
+    #[test]
+    fn crosstalk_below_budget_keeps_ternary() {
+        let p = WriteProtocol::new(2.0, 0.2);
+        assert!(p.crosstalk_ok());
+        for q in [1i8, -1] {
+            for nb in [1i8, -1] {
+                assert_eq!(p.write_readback(q, nb, 0.0), q, "q={q} nb={nb}");
+            }
+        }
+    }
+
+    /// 判据的反面：串扰超过硬上限（0.5）时必然出现误判。
+    #[test]
+    fn crosstalk_above_limit_breaks_ternary() {
+        let p = WriteProtocol::new(2.0, 0.6);
+        assert!(!p.crosstalk_ok());
+        let mut wrong = 0;
+        for q in [1i8, -1] {
+            for nb in [1i8, -1] {
+                if p.write_readback(q, nb, 0.0) != q {
+                    wrong += 1;
+                }
+            }
+        }
+        assert!(wrong > 0, "c=0.6 时应出现误判");
+    }
+
+    /// 判据：工程档（c < 0.25）叠加相位噪声 σ = 0.3 时仍零误判。
+    #[test]
+    fn crosstalk_and_noise_within_budget() {
+        let p = WriteProtocol::new(2.0, 0.2);
+        let mut seed = 11u64;
+        let sigma = 0.3;
+        let mut err = 0usize;
+        for _ in 0..5_000 {
+            for q in [1i8, -1] {
+                for nb in [1i8, -1] {
+                    let n = sigma * noise(&mut seed);
+                    if p.write_readback(q, nb, n) != q {
+                        err += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(err, 0, "工程档内不该有误判");
+    }
+
+    /// `CUTOFF` 与 `PHASE_NEG` 在模块间一致（避免两处常量漂移）。
+    #[test]
+    fn constants_are_consistent() {
+        assert!(CUTOFF > 0.0);
+        assert!((PHASE_NEG - std::f64::consts::PI).abs() < 1e-12);
+    }
+}

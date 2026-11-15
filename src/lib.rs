@@ -94,6 +94,7 @@ pub mod merge;
 pub mod net;
 pub mod ops;
 pub mod optical;
+pub mod optical_write;
 pub mod oracle;
 pub mod perm_key;
 pub mod perturb;
