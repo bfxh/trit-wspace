@@ -76,6 +76,7 @@ use crate::affect::Affect;
 use crate::blend::Blend;
 use crate::edit::{Journal, Patch};
 use crate::error::{Error, Result};
+use crate::feeling::{Facts, Feeling};
 use crate::memory::Memory;
 use crate::monitor::{DEFAULT_WINDOW, Monitor};
 use crate::motive::{
@@ -377,6 +378,27 @@ impl Cycle {
     #[must_use]
     pub fn affect(&self) -> Affect {
         self.affect
+    }
+
+    /// 它对自己这份感受的读数：是什么、从哪来、有多确定、要不要说。
+    ///
+    /// 原料全部是已经算好的读数——感受、混合、说错几位、覆盖率、报警位。
+    /// 这个函数不新增任何状态，也不替调用方做决定：它只回答「现在这份感受
+    /// 值不值得说」，说不说仍然由调用方（或语言层）拿主意。
+    #[must_use]
+    pub fn feeling(&self) -> Feeling {
+        let mismatch = match &self.last_truth {
+            Some(truth) => self.self_model.mismatch(truth).unwrap_or(0),
+            None => 0,
+        };
+        Feeling::read(&Facts {
+            affect: self.affect,
+            blend: self.blend,
+            mismatch,
+            coverage: self.self_model.coverage(),
+            assertions: ASSERTIONS,
+            alarms: self.view().alarm_mask,
+        })
     }
 
     /// 记忆。

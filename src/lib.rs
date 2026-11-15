@@ -75,6 +75,7 @@ pub mod edit;
 pub mod error;
 pub mod exhaustive;
 pub mod explain;
+pub mod feeling;
 pub mod fingerprint;
 pub mod forgetting;
 pub mod formats;
