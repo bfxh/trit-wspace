@@ -177,3 +177,24 @@ is_stricter(≤3, ≤4) = true；is_stricter(≤4, ≤3) = false
 这个坑是 `is_stricter_detects_proper_superset` 测试抓到的（第一版实现还把子集方向
 写反了：`new ⊆ old` 应为 `old ⊆ new`）。**判据本身的错误比被验证对象的错误更难发现**，
 所以 §7.2 第 3 条（承重变化报告）应该成为改验证集时的强制步骤。
+
+### 7.5 判据自检（判据本身也要被验证）
+
+§7.4 里 `is_stricter` 的第一版把子集方向写反了（`new ⊆ old`，应为 `old ⊆ new`），
+是被测试抓到的。但更值得警惕的是：**如果测试也写错了呢？**
+
+所以给 §7 的三个判据各配一个**独立参考**（不共享实现的推导路径）：
+
+| 判据 | 自检方式 | 测试 |
+|---|---|---|
+| `is_stricter` | 与暴力子集判断逐对一致（32 组随机集合对） | `is_stricter_matches_bruteforce` |
+| `verify_shift` | `tightened` / `loosened` 互斥、总数不超转换数 | `verify_shift_partitions_transitions` |
+| `load_bearing_map` | 与「手工改一条 → 重算行为 → 比较」逐条一致 | `load_bearing_matches_bruteforce` |
+| `is_stricter` 边界 | 空集 / 自己 vs 自己 / 非空 → 空 | `is_stricter_edge_cases` |
+
+关键在「独立」二字：暴力参考是**手工把这件事做一遍**，不是调用被测函数。
+`load_bearing_matches_bruteforce` 尤其如此——它不调 `load_bearing_map` 的内部分支，
+而是自己 `clone → 改一条 → trace_behavior → 比较`，与实现的代码路径完全分开。
+
+因此这类测试能抓住「判据方向写反」「边界判反」这类错误——那正是 §7.4 里发生的事。
+**被验证对象错了，测试会红；判据错了，只有「判据的判据」才会红。**

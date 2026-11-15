@@ -232,3 +232,89 @@ fn load_bearing_map_is_deterministic() {
         load_bearing_map(&machine, 0, &sequences)
     );
 }
+
+// ==== 判据自检：判据本身也要被验证 ====
+
+/// 随机序列集（给「判据 vs 暴力」的对照用）。
+fn random_sequences(seed: u64, len: usize) -> Vec<Vec<usize>> {
+    let mut rng = seed;
+    (0..len)
+        .map(|_| {
+            (0..2)
+                .map(|_| {
+                    rng = rng
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    (rng >> 33) as usize % INPUTS
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// 33. 判据自检：`is_stricter` 必须与「暴力子集判断」逐对一致（随机集合对）。
+///
+/// 这是为了防止 §7 里那个真实的坑——第一版 `is_stricter` 把子集方向写反了，
+/// 而它**本身没有测试**时看起来完全合理。
+#[test]
+fn is_stricter_matches_bruteforce() {
+    for seed in 0..32u64 {
+        let old = random_sequences(seed, 8);
+        let new = random_sequences(seed + 1000, 12);
+        let brute = new.len() > old.len() && old.iter().all(|sequence| new.contains(sequence));
+        assert_eq!(
+            is_stricter(&old, &new),
+            brute,
+            "seed={seed}：old={old:?} new={new:?}"
+        );
+    }
+}
+
+/// 34. 判据自检：`tightened` 与 `loosened` 互斥，且总数不超过转换数。
+#[test]
+fn verify_shift_partitions_transitions() {
+    let machine = Machine::vending();
+    let shift = verify_shift(
+        &machine,
+        0,
+        &all_sequences_up_to(3),
+        &all_sequences_up_to(4),
+    );
+    for object in &shift.tightened {
+        assert!(
+            !shift.loosened.contains(object),
+            "同一条转换不能既算变严又算变松：{object:?}"
+        );
+    }
+    assert!(
+        shift.tightened.len() + shift.loosened.len() <= STATES * INPUTS,
+        "变化条数不能超过转换总数"
+    );
+}
+
+/// 35. 判据自检：`load_bearing_map` 的「承重」必须与暴力逐条一致。
+///
+/// 暴力参考：手工改一条转换、重新算行为、比较是否变化——与实现路径完全独立。
+#[test]
+fn load_bearing_matches_bruteforce() {
+    let machine = Machine::vending();
+    let sequences = all_sequences(3);
+    let baseline = machine.trace_behavior(0, &sequences);
+    for ((state, input), loaded) in load_bearing_map(&machine, 0, &sequences) {
+        let mut tampered = machine.clone();
+        tampered.next[state][input] = (machine.step(state, input) + 1) % STATES;
+        let brute = tampered.trace_behavior(0, &sequences) != baseline;
+        assert_eq!(loaded, brute, "({state},{input}) 的承重判定与暴力不一致");
+    }
+}
+
+/// 36. 判据自检：`is_stricter` 对「自己 vs 自己」、空集对必须给出确定答案。
+#[test]
+fn is_stricter_edge_cases() {
+    let empty: Vec<Vec<usize>> = Vec::new();
+    let one = vec![vec![0usize, 1]];
+    assert!(!is_stricter(&empty, &empty), "空 vs 空不算变严");
+    assert!(is_stricter(&empty, &one), "空是任何非空集的子集");
+    assert!(!is_stricter(&one, &empty), "非空 → 空是变松");
+    assert!(!is_stricter(&one, &one), "自己 vs 自己不算变严");
+}
