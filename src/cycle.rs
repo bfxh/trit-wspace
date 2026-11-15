@@ -80,7 +80,7 @@ use crate::memory::Memory;
 use crate::monitor::{DEFAULT_WINDOW, Monitor};
 use crate::motive::{
     self, ALARM_COVERAGE, ALARM_MISMATCH, ALARM_SURPRISE_BLIND, ALARM_SURPRISE_ERROR, Action,
-    Proposal, View, World,
+    Priors, Proposal, View, World,
 };
 use crate::predict::{Predictor, Surprise};
 use crate::reader::{Reader, Reading};
@@ -94,6 +94,9 @@ pub const ASSERTIONS: usize = 6;
 
 /// 脉冲模拟的 tick 数。
 pub const TICKS: usize = 4;
+
+/// 每次 `retune` 把对应代价降低多少。
+pub const RETUNE_STEP: f64 = 0.05;
 
 /// 一次 `step` 之后的全部读数。
 #[derive(Clone, Debug, PartialEq)]
@@ -176,6 +179,7 @@ pub struct Cycle {
     monitor: Monitor,
     predictor: Predictor,
     reader: Reader,
+    priors: Priors,
     last_surprise: Surprise,
     last_reading: Option<Reading>,
     last_truth: Option<Vec<Trit>>,
@@ -204,6 +208,7 @@ impl Cycle {
             monitor: Monitor::new(DEFAULT_WINDOW),
             predictor: Predictor::new(ASSERTIONS)?,
             reader: Reader::new(width)?,
+            priors: Priors::default(),
             last_surprise: Surprise::default(),
             last_reading: None,
             last_truth: None,
@@ -461,7 +466,36 @@ impl Cycle {
     /// 所有候选动作，按预期收益降序。
     #[must_use]
     pub fn propose(&self) -> Vec<Proposal> {
-        motive::propose(&self.view())
+        motive::propose_with(&self.view(), &self.priors)
+    }
+
+    /// 当前先验（它的「性格」）。
+    #[must_use]
+    pub fn priors(&self) -> Priors {
+        self.priors
+    }
+
+    /// 根据报警调整自己的先验——「改变性格」的最小版本。
+    ///
+    /// - `mismatch` / `coverage` 报警 → 降低 `speak_cost`（更愿意说）
+    /// - `surprise` 报警 → 降低 `observe_cost`（更愿意看）
+    ///
+    /// 返回调整了几项；没有对应报警时不动。
+    pub fn retune(&mut self) -> usize {
+        let mask = self
+            .self_check()
+            .iter()
+            .fold(0u8, |mask, finding| mask | alarm_bit(finding.channel));
+        let mut adjusted = 0;
+        if mask & (ALARM_MISMATCH | ALARM_COVERAGE) != 0 {
+            self.priors.speak_cost = (self.priors.speak_cost - RETUNE_STEP).max(0.0);
+            adjusted += 1;
+        }
+        if mask & (ALARM_SURPRISE_ERROR | ALARM_SURPRISE_BLIND) != 0 {
+            self.priors.observe_cost = (self.priors.observe_cost - RETUNE_STEP).max(0.0);
+            adjusted += 1;
+        }
+        adjusted
     }
 
     /// 选中收益最高的动作。

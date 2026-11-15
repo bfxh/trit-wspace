@@ -79,6 +79,51 @@ pub const ALARM_COVERAGE: u8 = 1 << 3;
 /// 报警指向的动作能多拿多少收益——「知道哪里不对」应该让对应的动作更值。
 pub const ALARM_HINT: f64 = 0.5;
 
+/// 一套先验参数——这是它的「性格」。
+///
+/// 默认值就是上面那些 `pub const`；[`crate::cycle::Cycle`] 持有一份可变的副本，
+/// 于是它可以调整自己的性格（见 `Cycle::retune`）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Priors {
+    /// `Observe` 的期望收益折扣。
+    pub observe_discount: f64,
+    /// 起点已见过时的额外折扣。
+    pub seen_discount: f64,
+    /// 看一眼的代价。
+    pub observe_cost: f64,
+    /// 改一条断言的代价。
+    pub speak_cost: f64,
+    /// 解决一维矛盾能消掉多少。
+    pub resolve_gain: f64,
+    /// 承认一边的代价。
+    pub resolve_cost: f64,
+    /// 解释一维矛盾能消掉多少。
+    pub explain_gain: f64,
+    /// 挂一个解释的代价。
+    pub explain_cost: f64,
+    /// 每条未处理报警让「什么都不做」变贵多少。
+    pub alarm_cost: f64,
+    /// 报警指向的动作能多拿多少。
+    pub alarm_hint: f64,
+}
+
+impl Default for Priors {
+    fn default() -> Self {
+        Self {
+            observe_discount: OBSERVE_DISCOUNT,
+            seen_discount: SEEN_DISCOUNT,
+            observe_cost: OBSERVE_COST,
+            speak_cost: SPEAK_COST,
+            resolve_gain: RESOLVE_GAIN,
+            resolve_cost: RESOLVE_COST,
+            explain_gain: EXPLAIN_GAIN,
+            explain_cost: EXPLAIN_COST,
+            alarm_cost: ALARM_COST,
+            alarm_hint: ALARM_HINT,
+        }
+    }
+}
+
 /// 世界：它只能回答「这一拍你看到什么」，不替它决定看什么。
 pub trait World {
     /// 世界的一拍：这一拍测到的感受、观测模式、标签。
@@ -158,22 +203,30 @@ pub struct View {
 
 /// 给所有候选动作打分，按收益降序返回。
 ///
+/// 用默认先验打分——向后兼容的入口。
+#[must_use]
+pub fn propose(view: &View) -> Vec<Proposal> {
+    propose_with(view, &Priors::default())
+}
+
+/// 用给定的先验打分——[`crate::cycle::Cycle`] 用这个，因为它会调整自己的先验。
+///
 /// 五个动作总是全部列出（`Speak` 只在有未知断言时出现），所以结果非空——
 /// 调用方总能拿到一个选择，包括「什么都不做」。
 #[must_use]
-pub fn propose(view: &View) -> Vec<Proposal> {
+pub fn propose_with(view: &View, priors: &Priors) -> Vec<Proposal> {
     let mut proposals = Vec::with_capacity(5);
 
     // 「说的和实测不符」「一直没开口」这两类报警，指向「补一条自我描述」。
     let speak_hint = if view.alarm_mask & (ALARM_MISMATCH | ALARM_COVERAGE) != 0 {
-        ALARM_HINT
+        priors.alarm_hint
     } else {
         0.0
     };
     if let Some(index) = view.first_unknown {
         proposals.push(Proposal {
             action: Action::Speak(index),
-            gain: 1.0 - SPEAK_COST + speak_hint,
+            gain: 1.0 - priors.speak_cost + speak_hint,
             rationale: "有一条关于自己的断言还是空白，照实测补上；收益是确定的",
         });
     }
@@ -183,33 +236,34 @@ pub fn propose(view: &View) -> Vec<Proposal> {
     if view.unexplained > 0.0 {
         proposals.push(Proposal {
             action: Action::Explain,
-            gain: view.unexplained * EXPLAIN_GAIN - EXPLAIN_COST,
+            gain: view.unexplained * priors.explain_gain - priors.explain_cost,
             rationale: "有维度在互相拉扯，给它一个解释比丢掉一侧更好",
         });
 
         proposals.push(Proposal {
             action: Action::Resolve,
-            gain: view.unexplained * RESOLVE_GAIN - RESOLVE_COST,
+            gain: view.unexplained * priors.resolve_gain - priors.resolve_cost,
             rationale: "矛盾还没被理解，只能先承认一边把它压下去",
         });
     }
 
     // 「预测落空」「一直在盲区」这两类报警，指向「去看一眼」。
     let observe_hint = if view.alarm_mask & (ALARM_SURPRISE_ERROR | ALARM_SURPRISE_BLIND) != 0 {
-        ALARM_HINT
+        priors.alarm_hint
     } else {
         0.0
     };
     let (gain, rationale) = if view.blind == 0 {
-        (-OBSERVE_COST, "眼下没有盲区，看一眼纯粹是花钱")
+        (-priors.observe_cost, "眼下没有盲区，看一眼纯粹是花钱")
     } else if view.state_seen {
         (
-            view.blind as f64 * OBSERVE_DISCOUNT * SEEN_DISCOUNT - OBSERVE_COST,
+            view.blind as f64 * priors.observe_discount * priors.seen_discount
+                - priors.observe_cost,
             "这个起点见过，但它的去向我还没把握透，收益再打个折",
         )
     } else {
         (
-            view.blind as f64 * OBSERVE_DISCOUNT - OBSERVE_COST,
+            view.blind as f64 * priors.observe_discount - priors.observe_cost,
             "预测里还有没把握的位，看一眼世界能削掉它们（期望收益打折）",
         )
     };
@@ -221,7 +275,7 @@ pub fn propose(view: &View) -> Vec<Proposal> {
 
     proposals.push(Proposal {
         action: Action::Reflect,
-        gain: -(view.alarm_mask.count_ones() as f64 * ALARM_COST),
+        gain: -(view.alarm_mask.count_ones() as f64 * priors.alarm_cost),
         rationale: if view.alarm_mask == 0 {
             "什么都不做，不确定性不增不减"
         } else {

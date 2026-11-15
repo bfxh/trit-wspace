@@ -95,5 +95,21 @@ fn main() {
         "撤销并滑过窗口后应重新报：{again:?}"
     );
     assert!(rest.gain < 0.0, "报警时歇着是负收益：{rest:?}");
-    println!("\n→ 四条断言成立");
+
+    println!("\n=== 5. 改自己的先验 ===");
+    let before = cycle.priors();
+    let adjusted = cycle.retune();
+    let after = cycle.priors();
+    println!(
+        "  调整了 {} 项：speak_cost {:.2} → {:.2}，observe_cost {:.2} → {:.2}",
+        adjusted, before.speak_cost, after.speak_cost, before.observe_cost, after.observe_cost
+    );
+    println!("  （coverage 报警 → 它把「说话」的代价调低了——这是改自己的性格）");
+
+    assert!(adjusted >= 1, "有报警就该调整");
+    assert!(
+        after.speak_cost < before.speak_cost,
+        "coverage 报警降低说话代价"
+    );
+    println!("\n→ 六条断言成立");
 }
