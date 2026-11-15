@@ -715,7 +715,7 @@ fn main() {
             cursor2 += 1;
             for t in 1..seq.len() {
                 let window = Lm::window_of(&seq[..t], pad);
-                let (x, h, logits, s1, s2) = student.forward(&window, true);
+                let (x, h, logits, s1, s2) = student.forward(&window, false);
                 let (_, _, t_logits, _, _) = teacher.forward(&window, false);
                 let p_t = Lm::softmax(&t_logits);
                 let p_s = Lm::softmax(&logits);
@@ -729,8 +729,8 @@ fn main() {
 
                 // dKL/dlogits_s = p_s - p_t
                 let dlogits: Vec<f32> = p_s.iter().zip(&p_t).map(|(ps, pt)| ps - pt).collect();
-                let w1_q = &student.w1_q;
-                let w2_q = &student.w2_q;
+                let w1_q = &student.w1;
+                let w2_q = &student.w2;
                 for row in 0..v {
                     g_b2[row] += dlogits[row];
                     for col in 0..H {
