@@ -205,6 +205,30 @@ fn main() {
         features.len() * TIERS,
         features.len() * 2
     );
+    // 失配构成分析：最优配置（5 轮迭代三值化）剩下的 11 个失配到底是什么
+    let mut best_weights = train_rows(&features, &binary_expected, 2, cols, 20);
+    for _ in 1..5 {
+        best_weights = train_rows_from(&best_weights, &features, &binary_expected, 2, cols, 20);
+    }
+    let best_bias = vec![0.0f32; 2];
+    let best_allowed: Vec<usize> = (0..cols).collect();
+    let _ = greedy(
+        &mut best_weights,
+        &best_bias,
+        2,
+        cols,
+        &features,
+        &binary_expected,
+        &best_allowed,
+    );
+    mismatch_report(
+        &best_weights,
+        &best_bias,
+        cols,
+        &features,
+        &binary_expected,
+        &selected,
+    );
     split_robustness(items);
 }
 
@@ -1069,6 +1093,90 @@ fn run_weights(
         final_,
         library_loss: library_loss(&trits, &bias, rows, cols, features, expected),
     }
+}
+
+/// 失配构成分析：剩下的失配到底是「邻档误判」「跨档误判」还是「越界编码」，
+/// 以及它们离档边界有多近。用来判断这些失配是不是标注噪声。
+fn mismatch_report(
+    weights: &[f32],
+    bias: &[f32],
+    cols: usize,
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+    selected: &[(usize, &Value)],
+) {
+    let mut strict = 0usize;
+    let mut adjacent = 0usize;
+    let mut far = 0usize;
+    let mut out_of_range = 0usize;
+    let mut mid_involved = 0usize;
+    let mut either = 0usize;
+    let mut near_boundary = 0usize;
+    let mut scores = Vec::new();
+    for ((input, want), (tier, item)) in features.iter().zip(expected).zip(selected.iter()) {
+        let l0 = dot(&weights[..cols], input) + bias[0];
+        let l1 = dot(&weights[cols..], input) + bias[1];
+        let bits = (sign_of(l0), sign_of(l1));
+        let predicted = match bits {
+            (Trit::Neg, Trit::Neg) => Some(0usize),
+            (Trit::Neg, Trit::Pos) => Some(1),
+            (Trit::Pos, Trit::Pos) => Some(2),
+            _ => None,
+        };
+        if bits.0 == want[0] && bits.1 == want[1] {
+            continue;
+        }
+        strict += 1;
+        let gap = predicted.map(|value| value.abs_diff(*tier));
+        let is_adjacent = gap == Some(1);
+        let is_far = gap.is_some_and(|value| value >= 2);
+        let is_out = predicted.is_none();
+        let is_mid = *tier == 1 || predicted == Some(1);
+        if is_adjacent {
+            adjacent += 1;
+        }
+        if is_far {
+            far += 1;
+        }
+        if is_out {
+            out_of_range += 1;
+        }
+        if is_mid {
+            mid_involved += 1;
+        }
+        if is_adjacent || is_mid {
+            either += 1;
+        }
+        let score = item["score"].as_f64().expect("score");
+        scores.push(score);
+        if (score - 1.5).abs() < 0.75 || (score - 3.5).abs() < 0.75 {
+            near_boundary += 1;
+        }
+    }
+    println!("\n=== 失配构成分析（最优配置 trained20x5）===");
+    println!(
+        "严格失配 {strict}/{}：邻档 {}、跨两档 {}、越界编码 {}、涉及中档 {}",
+        features.len() * 2,
+        adjacent,
+        far,
+        out_of_range,
+        mid_involved
+    );
+    println!("靠近档边界（score 距 1.5/3.5 < 0.75）：{near_boundary}/{strict}");
+    if !scores.is_empty() {
+        let mean = scores.iter().sum::<f64>() / scores.len() as f64;
+        println!(
+            "失配样本的 STS score：均值 {mean:.2}，范围 {:.2}..{:.2}",
+            scores.iter().copied().fold(f64::MAX, f64::min),
+            scores.iter().copied().fold(f64::MIN, f64::max)
+        );
+    }
+    println!(
+        "放宽判据后：邻档容忍 → 剩 {}；中档容忍 → 剩 {}；两者都容忍 → 剩 {}",
+        strict - adjacent,
+        strict - mid_involved,
+        strict - either
+    );
 }
 
 fn run_trained(
