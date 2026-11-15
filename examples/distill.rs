@@ -35,6 +35,8 @@ const H: usize = 128;
 const STEPS: usize = 3000;
 const BATCH: usize = 2;
 const LR: f32 = 0.05;
+/// 阶段 2 的 hidden 蒸馏权重：0 表示只用硬标签 CE（对照臂）。
+const HIDDEN_LAMBDA: f32 = 1.0;
 const MAX_GEN: usize = 40;
 const VALID: usize = 500;
 
@@ -333,7 +335,7 @@ impl Lm {
         for row in 0..H {
             let mut sum = self.b1[row];
             for col in 0..W * D {
-                sum += w1_q[row * W * D + col] * x[col];
+                sum += w1_q[row * W * D + col] * x[col] * s1;
             }
             h[row] = sum.max(0.0);
         }
@@ -347,7 +349,7 @@ impl Lm {
         for row in 0..v {
             let mut sum = self.b2[row];
             for col in 0..H {
-                sum += w2_q[row * H + col] * h[col];
+                sum += w2_q[row * H + col] * h[col] * s2;
             }
             logits[row] = sum;
         }
@@ -698,11 +700,13 @@ fn main() {
     }
     println!("  教师（f32）完成：loss {first:.4} → {last:.4}");
 
-    // 阶段 2：学生（三值）从教师的软标签蒸馏（KL 散度）。
+    // 阶段 2：学生（三值）从教师的 hidden states 蒸馏（+ 硬标签 CE）。
     let mut cursor2 = 0usize;
     let mut first2 = 0.0f32;
     let mut last2 = 0.0f32;
     for step in 0..STEPS {
+        let mut cos_sum = 0.0f32;
+        let mut cos_n = 0usize;
         for buffer in [&mut g_emb, &mut g_w1, &mut g_b1, &mut g_w2, &mut g_b2] {
             for slot in buffer.iter_mut() {
                 *slot = 0.0;
@@ -716,29 +720,53 @@ fn main() {
             for t in 1..seq.len() {
                 let window = Lm::window_of(&seq[..t], pad);
                 let (x, h, logits, s1, s2) = student.forward(&window, true);
-                let (_, _, t_logits, _, _) = teacher.forward(&window, false);
-                // 直接回归 teacher 的 logits（MSE），避开 softmax 饱和。
-                let dlogits: Vec<f32> = logits
+                let (_, t_h, t_logits, _, _) = teacher.forward(&window, false);
+                // λ>0：hidden 蒸馏 + 硬标签 CE；λ=0：纯 KL 软目标（§11.19 对照臂）。
+                let (ce, dlogits) = if HIDDEN_LAMBDA > 0.0 {
+                    Lm::softmax_loss(&logits, seq[t])
+                } else {
+                    let p_t = Lm::softmax(&t_logits);
+                    let p_s = Lm::softmax(&logits);
+                    let kl: f32 = p_t
+                        .iter()
+                        .zip(&p_s)
+                        .map(|(a, b)| a * (a.max(1e-9).ln() - b.max(1e-9).ln()))
+                        .sum();
+                    let d: Vec<f32> = p_s.iter().zip(&p_t).map(|(a, b)| a - b).collect();
+                    (kl, d)
+                };
+                // 表示蒸馏：回归 teacher 的 hidden states（两边 h 维度同为 H，无需投影）。
+                let h_mse: f32 = h
                     .iter()
-                    .zip(&t_logits)
-                    .map(|(s, t)| 2.0 * (s - t) / v as f32)
-                    .collect();
-                let loss: f32 = logits
-                    .iter()
-                    .zip(&t_logits)
-                    .map(|(s, t)| (s - t) * (s - t) / v as f32)
+                    .zip(&t_h)
+                    .map(|(s, t)| (s - t) * (s - t) / H as f32)
                     .sum();
-                total += loss;
+                total += ce + HIDDEN_LAMBDA * h_mse;
                 count += 1;
-                // 诊断：软目标 vs 硬目标的梯度范数（只打一次）
+                // 诊断：h 余弦 + 两路梯度量级（只打一次）
                 if step == 0 && t == 1 {
-                    let soft_l1: f32 = dlogits.iter().map(|x| x.abs()).sum();
-                    let (_, hard_dlogits) = Lm::softmax_loss(&logits, seq[t]);
-                    let hard_l1: f32 = hard_dlogits.iter().map(|x| x.abs()).sum();
+                    let dot: f32 = h.iter().zip(&t_h).map(|(a, b)| a * b).sum();
+                    let nh: f32 = h.iter().map(|a| a * a).sum::<f32>().sqrt();
+                    let nt: f32 = t_h.iter().map(|b| b * b).sum::<f32>().sqrt();
+                    let ce_l1: f32 = dlogits.iter().map(|x| x.abs()).sum();
+                    let hid_l1: f32 = h
+                        .iter()
+                        .zip(&t_h)
+                        .map(|(s, t)| (2.0 * (s - t) / H as f32).abs())
+                        .sum();
                     println!(
-                        "  [诊断] 软目标 dlogits L1={soft_l1:.6}｜硬目标 L1={hard_l1:.6}｜比值 {:.2}",
-                        soft_l1 / hard_l1.max(1e-9)
+                        "  [诊断] CE={ce:.4}｜h_mse={h_mse:.6}｜h cos={:.4}｜dlogits L1={ce_l1:.4}｜hidden 项 L1={:.4}",
+                        dot / (nh * nt).max(1e-9),
+                        HIDDEN_LAMBDA * hid_l1
                     );
+                }
+                // h 对齐度追踪（每 500 步采一次）
+                if step % 500 == 0 {
+                    let dot: f32 = h.iter().zip(&t_h).map(|(a, b)| a * b).sum();
+                    let nh: f32 = h.iter().map(|a| a * a).sum::<f32>().sqrt();
+                    let nt: f32 = t_h.iter().map(|b| b * b).sum::<f32>().sqrt();
+                    cos_sum += dot / (nh * nt).max(1e-9);
+                    cos_n += 1;
                 }
                 let w1_q = &student.w1_q;
                 let w2_q = &student.w2_q;
@@ -751,7 +779,13 @@ fn main() {
                 let mut dh = [0.0f32; H];
                 for row in 0..v {
                     for col in 0..H {
-                        dh[col] += w2_q[row * H + col] * dlogits[row];
+                        dh[col] += w2_q[row * H + col] * dlogits[row] * s2;
+                    }
+                }
+                // hidden 回归项：dL/dh_s = λ·2(h_s - h_t)/H
+                if HIDDEN_LAMBDA > 0.0 {
+                    for col in 0..H {
+                        dh[col] += HIDDEN_LAMBDA * 2.0 * (h[col] - t_h[col]) / H as f32;
                     }
                 }
                 for row in 0..H {
@@ -766,7 +800,7 @@ fn main() {
                 let mut dx = vec![0.0f32; W * D];
                 for row in 0..H {
                     for col in 0..W * D {
-                        dx[col] += w1_q[row * W * D + col] * dh[row];
+                        dx[col] += w1_q[row * W * D + col] * dh[row] * s1;
                     }
                 }
                 for (pos, id) in window.iter().enumerate() {
@@ -795,10 +829,15 @@ fn main() {
         }
         last2 = mean;
         if step % 500 == 0 || step + 1 == STEPS {
-            println!("  蒸馏第 {:>4} 步｜KL {:.4}", step + 1, mean);
+            println!(
+                "  蒸馏第 {:>4} 步｜loss {:.4}｜h cos {:.4}",
+                step + 1,
+                mean,
+                cos_sum / cos_n.max(1) as f32
+            );
         }
     }
-    println!("  学生（三值）蒸馏完成：KL {first2:.4} → {last2:.4}");
+    println!("  学生（三值）蒸馏完成：loss {first2:.4} → {last2:.4}");
 
     // 验证集：同一个模型，三种解码各跑一遍验收器。
     let modes = [
