@@ -186,11 +186,7 @@ fn xorshift(state: &mut u64) -> f32 {
 impl Lm {
     fn new(vocab: Vec<char>) -> Self {
         let v = vocab.len();
-        let index = vocab
-            .iter()
-            .enumerate()
-            .map(|(i, ch)| (*ch, i))
-            .collect();
+        let index = vocab.iter().enumerate().map(|(i, ch)| (*ch, i)).collect();
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut scale = |count: usize| {
             (0..count)
@@ -402,11 +398,7 @@ fn punctuation_rates(texts: &[String]) -> Vec<f64> {
 
 /// JS 散度（离散分布）。
 fn js_divergence(left: &[f64], right: &[f64]) -> f64 {
-    let mid: Vec<f64> = left
-        .iter()
-        .zip(right)
-        .map(|(a, b)| (a + b) / 2.0)
-        .collect();
+    let mid: Vec<f64> = left.iter().zip(right).map(|(a, b)| (a + b) / 2.0).collect();
     let kl = |a: &[f64], b: &[f64]| -> f64 {
         a.iter()
             .zip(b)
@@ -424,10 +416,7 @@ fn js_divergence(left: &[f64], right: &[f64]) -> f64 {
 
 /// L1 距离。
 fn l1(left: &[f64], right: &[f64]) -> f64 {
-    left.iter()
-        .zip(right)
-        .map(|(a, b)| (a - b).abs())
-        .sum()
+    left.iter().zip(right).map(|(a, b)| (a - b).abs()).sum()
 }
 
 /// 完全相同的句子占比。
@@ -439,7 +428,11 @@ fn duplicate_rate(texts: &[String]) -> f64 {
     for text in texts {
         *seen.entry(text.as_str()).or_insert(0) += 1;
     }
-    let repeats: usize = seen.values().filter(|count| **count > 1).map(|count| count - 1).sum();
+    let repeats: usize = seen
+        .values()
+        .filter(|count| **count > 1)
+        .map(|count| count - 1)
+        .sum();
     repeats as f64 / texts.len() as f64
 }
 
@@ -447,10 +440,7 @@ fn main() {
     let pairs = load("data/s1.jsonl");
     let split = pairs.len().saturating_sub(VALID);
     let (train, valid) = pairs.split_at(split);
-    assert!(
-        !valid.is_empty(),
-        "没有验证样本，V1 无法判定——空集不算通过"
-    );
+    assert!(!valid.is_empty(), "没有验证样本，V1 无法判定——空集不算通过");
     println!("=== V1：模型能不能过 C1–C6 ===");
     println!(
         "  训练 {} 条｜验证 {} 条｜模型 窗口 {W} × 隐层 {H}",
