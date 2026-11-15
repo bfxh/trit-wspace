@@ -199,6 +199,20 @@ fn main() {
         &features,
         &ternary_expected,
     ));
+    // 间隔损失：hinge margin 训练，评估仍用严格符号匹配
+    for margin in [1.0f64, 2.0] {
+        let (margin_weights, margin_bias) =
+            train_iterated_margin(&features, &binary_expected, 2, cols, 5, 20, margin);
+        runs.push(run_weights(
+            &format!("binary/margin{margin:.0}"),
+            margin_weights,
+            margin_bias,
+            2,
+            cols,
+            &features,
+            &binary_expected,
+        ));
+    }
 
     println!("\n=== 对照（评估预算统一为 {BUDGET}）===");
     println!(
@@ -298,6 +312,81 @@ fn binary_classification(items: &[Value]) {
         features.len(),
         features.len()
     );
+}
+
+/// 带间隔的感知机：`target * score < margin` 时更新（hinge loss）。
+///
+/// 与普通感知机的差别：不再只在「符号错」时更新，而是要求正确侧也留出 `margin`。
+/// 对三值权重来说这是把「判对」变成「判对且有余量」。
+#[allow(clippy::too_many_arguments)]
+fn train_rows_margin(
+    init_w: &[f32],
+    init_b: &[f32],
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+    rows: usize,
+    cols: usize,
+    epochs: usize,
+    margin: f64,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut weights = init_w.to_vec();
+    let mut bias = init_b.to_vec();
+    for row in 0..rows {
+        let mut w: Vec<f64> = (0..cols)
+            .map(|col| f64::from(weights[row * cols + col]))
+            .collect();
+        let b = f64::from(bias[row]);
+        for _ in 0..epochs {
+            let mut changed = false;
+            for (input, want) in features.iter().zip(expected) {
+                let target = f64::from(want[row].to_i8());
+                let score: f64 = w
+                    .iter()
+                    .zip(input)
+                    .map(|(a, x)| a * f64::from(*x))
+                    .sum::<f64>()
+                    + b;
+                if target * score < margin {
+                    for (slot, x) in w.iter_mut().zip(input) {
+                        *slot += target * f64::from(*x);
+                    }
+                    // **bias 冻结**：让 bias 参与训练会把初始失配推到 79/80
+                    // （与 §2.9 的 `trained20x5+bias` 同一现象），所以这里只更新权重。
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for col in 0..cols {
+            weights[row * cols + col] = f32::from(sign(w[col]).to_i8());
+        }
+        bias[row] = b as f32;
+    }
+    (weights, bias)
+}
+
+/// 间隔训练 + 迭代三值化。
+fn train_iterated_margin(
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+    rows: usize,
+    cols: usize,
+    rounds: usize,
+    epochs: usize,
+    margin: f64,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut weights = vec![0.0f32; rows * cols];
+    let mut bias = vec![0.0f32; rows];
+    for _ in 0..rounds.max(1) {
+        let (next_w, next_b) = train_rows_margin(
+            &weights, &bias, features, expected, rows, cols, epochs, margin,
+        );
+        weights = next_w;
+        bias = next_b;
+    }
+    (weights, bias)
 }
 
 /// 切分稳健性：同一份数据用「固定阈值」与「分位数 33/66」两种切法，
