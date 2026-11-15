@@ -129,6 +129,18 @@ fn main() {
         &binary_expected,
         &gains[..16.min(gains.len())],
     ));
+    // 有序初始化：低–高主轴 + 中档阈值（不用类质心平铺）
+    let (mut ordered_weights, ordered_bias, ordered_expected) =
+        binary_init_ordered(&centroids, &features, &selected, cols);
+    runs.push(run_ordered(
+        "binary/ordered",
+        &mut ordered_weights,
+        &ordered_bias,
+        2,
+        cols,
+        &features,
+        &ordered_expected,
+    ));
 
     println!("\n=== 对照（评估预算统一为 {BUDGET}）===");
     println!(
@@ -563,4 +575,82 @@ fn greedy_pair(
         steps += 1;
     }
     (initial, current, steps)
+}
+
+/// 有序初始化：三档是**有序**的（低 < 中 < 高），类质心平铺丢掉了顺序。
+///
+/// 改法：两条主轴 + 各自阈值——
+/// - 行 0（bit1）：`高 - 低` 方向，阈值取「高」与「中」投影的中点；
+/// - 行 1（bit0）：`中 - 低` 方向，阈值取「中」与「低」投影的中点。
+///
+/// 主轴只用两端，避免被中档稀释；阈值用 bias 表达，而不是固定 0。
+fn binary_init_ordered(
+    centroids: &[Vec<f64>],
+    features: &[Vec<f32>],
+    selected: &[(usize, &Value)],
+    cols: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<Vec<Trit>>) {
+    let mut weights = vec![0.0f32; 2 * cols];
+    for col in 0..cols {
+        weights[col] = f32::from(sign(centroids[2][col] - centroids[0][col]).to_i8());
+        weights[cols + col] = f32::from(sign(centroids[1][col] - centroids[0][col]).to_i8());
+    }
+    let proj_top: Vec<f32> = features.iter().map(|x| dot(&weights[..cols], x)).collect();
+    let proj_mid: Vec<f32> = features.iter().map(|x| dot(&weights[cols..], x)).collect();
+    let bias = vec![
+        -((mean_of(&proj_top, selected, 2) + mean_of(&proj_top, selected, 1)) / 2.0),
+        -((mean_of(&proj_mid, selected, 1) + mean_of(&proj_mid, selected, 0)) / 2.0),
+    ];
+    let expected = selected
+        .iter()
+        .map(|(tier, _)| binary_expect(*tier))
+        .collect();
+    (weights, bias, expected)
+}
+
+/// 自定义 bias 的单点贪心（有序初始化用；全列候选）。
+fn run_ordered(
+    name: &str,
+    weights: &mut [f32],
+    bias: &[f32],
+    rows: usize,
+    cols: usize,
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+) -> Run {
+    let allowed: Vec<usize> = (0..cols).collect();
+    let candidates = allowed.len() * rows * 2;
+    let (initial, final_, steps) = greedy(weights, bias, rows, cols, features, expected, &allowed);
+    let trits: Vec<i8> = weights.iter().map(|&value| value as i8).collect();
+    Run {
+        name: name.to_string(),
+        rows,
+        cols_used: cols,
+        candidates,
+        steps,
+        initial,
+        final_,
+        library_loss: library_loss(&trits, bias, rows, cols, features, expected),
+    }
+}
+
+fn dot(weights: &[f32], input: &[f32]) -> f32 {
+    weights.iter().zip(input).map(|(w, x)| w * x).sum()
+}
+
+/// 某一档在给定投影上的均值（用于取阈值中点）。
+fn mean_of(values: &[f32], selected: &[(usize, &Value)], tier: usize) -> f32 {
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for (value, (label, _)) in values.iter().zip(selected) {
+        if *label == tier {
+            sum += f64::from(*value);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum / count as f64) as f32
+    }
 }
