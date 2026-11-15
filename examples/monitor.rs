@@ -76,7 +76,8 @@ fn main() {
         .expect("Reflect 总在候选里");
     println!(
         "  报警 {} 条｜「什么都不做」的收益：{:+.2}",
-        view.alarms, rest.gain
+        view.alarm_mask.count_ones(),
+        rest.gain
     );
     println!("  （没有报警时它是 0.00——有问题还歇着，是要付代价的）");
 

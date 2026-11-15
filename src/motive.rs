@@ -67,6 +67,18 @@ pub const EXPLAIN_COST: f64 = 0.1;
 /// 每一条未处理的报警，都会让「什么都不做」变得更贵。
 pub const ALARM_COST: f64 = 0.2;
 
+/// 报警位：预测落空。
+pub const ALARM_SURPRISE_ERROR: u8 = 1 << 0;
+/// 报警位：预测盲区。
+pub const ALARM_SURPRISE_BLIND: u8 = 1 << 1;
+/// 报警位：自我描述与实测不符。
+pub const ALARM_MISMATCH: u8 = 1 << 2;
+/// 报警位：自我描述长期空白。
+pub const ALARM_COVERAGE: u8 = 1 << 3;
+
+/// 报警指向的动作能多拿多少收益——「知道哪里不对」应该让对应的动作更值。
+pub const ALARM_HINT: f64 = 0.5;
+
 /// 世界：它只能回答「这一拍你看到什么」，不替它决定看什么。
 pub trait World {
     /// 世界的一拍：这一拍测到的感受、观测模式、标签。
@@ -140,8 +152,8 @@ pub struct View {
     pub ambivalence: f64,
     /// 其中**还未被解释**的部分（0..=1）——已解释的矛盾不该急着取舍。
     pub unexplained: f64,
-    /// 自我监视当前报了几条警——有未处理的问题时，「什么都不做」不再免费。
-    pub alarms: usize,
+    /// 报警通道的位掩码——不同报警指向不同动作。
+    pub alarm_mask: u8,
 }
 
 /// 给所有候选动作打分，按收益降序返回。
@@ -152,10 +164,16 @@ pub struct View {
 pub fn propose(view: &View) -> Vec<Proposal> {
     let mut proposals = Vec::with_capacity(5);
 
+    // 「说的和实测不符」「一直没开口」这两类报警，指向「补一条自我描述」。
+    let speak_hint = if view.alarm_mask & (ALARM_MISMATCH | ALARM_COVERAGE) != 0 {
+        ALARM_HINT
+    } else {
+        0.0
+    };
     if let Some(index) = view.first_unknown {
         proposals.push(Proposal {
             action: Action::Speak(index),
-            gain: 1.0 - SPEAK_COST,
+            gain: 1.0 - SPEAK_COST + speak_hint,
             rationale: "有一条关于自己的断言还是空白，照实测补上；收益是确定的",
         });
     }
@@ -176,6 +194,12 @@ pub fn propose(view: &View) -> Vec<Proposal> {
         });
     }
 
+    // 「预测落空」「一直在盲区」这两类报警，指向「去看一眼」。
+    let observe_hint = if view.alarm_mask & (ALARM_SURPRISE_ERROR | ALARM_SURPRISE_BLIND) != 0 {
+        ALARM_HINT
+    } else {
+        0.0
+    };
     let (gain, rationale) = if view.blind == 0 {
         (-OBSERVE_COST, "眼下没有盲区，看一眼纯粹是花钱")
     } else if view.state_seen {
@@ -191,14 +215,14 @@ pub fn propose(view: &View) -> Vec<Proposal> {
     };
     proposals.push(Proposal {
         action: Action::Observe,
-        gain,
+        gain: gain + observe_hint,
         rationale,
     });
 
     proposals.push(Proposal {
         action: Action::Reflect,
-        gain: -(view.alarms as f64 * ALARM_COST),
-        rationale: if view.alarms == 0 {
+        gain: -(view.alarm_mask.count_ones() as f64 * ALARM_COST),
+        rationale: if view.alarm_mask == 0 {
             "什么都不做，不确定性不增不减"
         } else {
             "明知有报警还歇着，是有代价的"

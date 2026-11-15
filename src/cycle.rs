@@ -78,7 +78,10 @@ use crate::edit::{Journal, Patch};
 use crate::error::{Error, Result};
 use crate::memory::Memory;
 use crate::monitor::{DEFAULT_WINDOW, Monitor};
-use crate::motive::{self, Action, Proposal, View, World};
+use crate::motive::{
+    self, ALARM_COVERAGE, ALARM_MISMATCH, ALARM_SURPRISE_BLIND, ALARM_SURPRISE_ERROR, Action,
+    Proposal, View, World,
+};
 use crate::predict::{Predictor, Surprise};
 use crate::reader::{Reader, Reading};
 use crate::self_model::SelfModel;
@@ -426,6 +429,10 @@ impl Cycle {
     pub fn view(&self) -> View {
         let has_truth = self.last_truth.is_some();
         let reading_uncertainty = self.last_reading.map_or(0, |reading| reading.uncertainty());
+        let alarm_mask = self
+            .self_check()
+            .iter()
+            .fold(0u8, |mask, finding| mask | alarm_bit(finding.channel));
         View {
             blind: if has_truth {
                 (self.last_surprise.blind + reading_uncertainty).min(ASSERTIONS)
@@ -447,7 +454,7 @@ impl Cycle {
                 .is_some_and(|truth| self.predictor.seen(truth).unwrap_or(false)),
             ambivalence: self.blend.ambivalence(),
             unexplained: self.blend.unexplained(),
-            alarms: self.self_check().len(),
+            alarm_mask,
         }
     }
 
@@ -576,6 +583,17 @@ pub struct Finding {
     pub trend: f64,
     /// 一句话判断。
     pub verdict: &'static str,
+}
+
+/// 通道名 → 报警位。
+fn alarm_bit(channel: &str) -> u8 {
+    match channel {
+        "surprise.error" => ALARM_SURPRISE_ERROR,
+        "surprise.blind" => ALARM_SURPRISE_BLIND,
+        "mismatch" => ALARM_MISMATCH,
+        "coverage" => ALARM_COVERAGE,
+        _ => 0,
+    }
 }
 
 /// `n` 个神经元全兴奋互连（自反馈为 0）、给定阈值。

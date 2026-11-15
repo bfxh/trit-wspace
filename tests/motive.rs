@@ -22,7 +22,7 @@ fn first_step_must_look() {
         state_seen: false,
         ambivalence: 0.0,
         unexplained: 0.0,
-        alarms: 0,
+        alarm_mask: 0,
     };
     assert_eq!(choose(&view).action, Action::Observe);
 }
@@ -37,7 +37,7 @@ fn blindness_outweighs_speaking() {
         state_seen: false,
         ambivalence: 0.0,
         unexplained: 0.0,
-        alarms: 0,
+        alarm_mask: 0,
     };
     let proposal = choose(&view);
     assert_eq!(proposal.action, Action::Observe);
@@ -55,7 +55,7 @@ fn partially_blind_seen_state_still_prefers_speaking() {
         state_seen: true,
         ambivalence: 0.0,
         unexplained: 0.0,
-        alarms: 0,
+        alarm_mask: 0,
     };
     let proposal = choose(&view);
     assert_eq!(proposal.action, Action::Speak(0));
@@ -76,7 +76,7 @@ fn full_blindness_keeps_observing_even_if_state_seen() {
         state_seen: true,
         ambivalence: 0.0,
         unexplained: 0.0,
-        alarms: 0,
+        alarm_mask: 0,
     };
     let proposal = choose(&view);
     assert_eq!(proposal.action, Action::Observe, "{proposal:?}");
@@ -95,7 +95,7 @@ fn nothing_to_do_means_rest() {
         state_seen: true,
         ambivalence: 0.0,
         unexplained: 0.0,
-        alarms: 0,
+        alarm_mask: 0,
     };
     assert_eq!(choose(&view).action, Action::Reflect);
 }
@@ -110,7 +110,7 @@ fn observing_without_blindness_costs_more_than_resting() {
         state_seen: false,
         ambivalence: 0.0,
         unexplained: 0.0,
-        alarms: 0,
+        alarm_mask: 0,
     };
     let proposals = propose(&view);
     let observe = proposals
@@ -131,7 +131,7 @@ fn proposals_are_sorted_by_gain_and_always_non_empty() {
         state_seen: false,
         ambivalence: 0.5,
         unexplained: 0.5,
-        alarms: 0,
+        alarm_mask: 0,
     };
     let proposals = propose(&view);
     assert_eq!(proposals.len(), 5, "看、说、解释、解决、不动五者都在");
@@ -159,7 +159,7 @@ fn every_proposal_carries_a_rationale() {
         state_seen: false,
         ambivalence: 0.0,
         unexplained: 0.0,
-        alarms: 0,
+        alarm_mask: 0,
     };
     for proposal in propose(&view) {
         assert!(!proposal.rationale.is_empty(), "{proposal:?}");
@@ -194,7 +194,7 @@ fn choice_is_deterministic() {
         state_seen: false,
         ambivalence: 0.0,
         unexplained: 0.0,
-        alarms: 0,
+        alarm_mask: 0,
     };
     assert_eq!(propose(&view), propose(&view));
 }
@@ -209,7 +209,7 @@ fn resolve_is_a_loss_without_conflict() {
         state_seen: true,
         ambivalence: 0.0,
         unexplained: 0.0,
-        alarms: 0,
+        alarm_mask: 0,
     };
     assert!(
         !propose(&view)
@@ -230,7 +230,7 @@ fn heavy_ambivalence_prefers_explaining() {
         state_seen: true,
         ambivalence: 1.0,
         unexplained: 1.0,
-        alarms: 0,
+        alarm_mask: 0,
     };
     let proposal = choose(&view);
     assert_eq!(proposal.action, Action::Explain, "{proposal:?}");
@@ -251,7 +251,7 @@ fn explained_ambivalence_stops_resolving() {
         state_seen: true,
         ambivalence: 1.0,
         unexplained: 0.0,
-        alarms: 0,
+        alarm_mask: 0,
     };
     assert!(
         !propose(&view)
@@ -272,7 +272,7 @@ fn mild_ambivalence_loses_to_speaking() {
         state_seen: true,
         ambivalence: 1.0 / 3.0,
         unexplained: 1.0 / 3.0,
-        alarms: 0,
+        alarm_mask: 0,
     };
     assert_eq!(choose(&view).action, Action::Speak(0), "轻度矛盾可以忍");
 }
@@ -287,9 +287,12 @@ fn alarms_make_resting_costly() {
         state_seen: true,
         ambivalence: 0.0,
         unexplained: 0.0,
-        alarms: 0,
+        alarm_mask: 0,
     };
-    let noisy = View { alarms: 3, ..quiet };
+    let noisy = View {
+        alarm_mask: 0b0111,
+        ..quiet
+    };
     let rest = |view: &View| {
         propose(view)
             .into_iter()
