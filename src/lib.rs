@@ -109,6 +109,7 @@ pub mod scale;
 pub mod scan;
 pub mod sequence;
 pub mod shard;
+pub mod snn;
 pub mod stats;
 pub mod task;
 pub mod task_merge;
