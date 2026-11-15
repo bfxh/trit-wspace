@@ -19,6 +19,7 @@
 
 // 矩阵运算用显式下标比迭代器更清楚；这类循环 clippy 会误报（同 src/learned/gradient.rs）。
 #![allow(clippy::needless_range_loop)]
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::fs;
@@ -176,8 +177,12 @@ fn load(path: &str) -> Vec<Pair> {
         if text.is_empty() {
             continue;
         }
-        // 话题线索：按词表归类，是「真正的话题标签」——不是抄答案开头。
-        let hint = topic_of(&text);
+        // 2 字线索：句子前 2 个非标点字符，与 §11.8 的高相关输入一致。
+        let hint: String = text
+            .chars()
+            .filter(|ch| !"，。！？、,.!?".contains(*ch))
+            .take(2)
+            .collect();
         out.push(Pair {
             brief: brief_from(&value),
             code: format!("{}|{hint}", brief_code(&value)),
