@@ -3,6 +3,8 @@
 //! 两个网络都能算出输出——**「能不能用」不是这里的判据**。判据只问一件事：
 //! 改起来贵不贵，有没有单点。这正是 `diagnose` 与 `design` 的分工。
 
+use trit_wspace::Trit;
+use trit_wspace::cycle::Cycle;
 use trit_wspace::design::{DesignOptions, DesignReading, LOAD_LIMIT, design};
 use trit_wspace::net::{Layer, Net};
 use trit_wspace::oracle::Oracle;
@@ -74,5 +76,23 @@ fn main() {
     let verdict = bad.verdict();
     assert!(verdict.contains("第 0 层第 0 行"), "{verdict}");
     assert_ne!(good.verdict(), verdict, "两个结构的病灶不同");
-    println!("\n→ 九条断言成立");
+
+    println!("\n=== 把设计读数接进认知环 ===");
+    let feel = bad.to_affect();
+    println!(
+        "单点支柱的感受：愉悦={:?} 唤醒={:?} 支配={:?}",
+        feel.pleasure, feel.arousal, feel.dominance
+    );
+    let mut cycle = Cycle::new(4).expect("new");
+    let step = cycle.step(feel, &[Trit::Pos; 4], 0).expect("step");
+    println!("它把这份感受写进实测前三位：{:?}", &step.truth[..3]);
+    println!("（`to_affect` 是类比不是测量：六维质量 → PAD 三维，规则写在 design.rs 里）");
+
+    assert_eq!(feel.pleasure, Trit::Neg, "硬病灶 → 不悦");
+    assert_eq!(
+        step.truth[..3],
+        [Trit::Neg, Trit::Pos, Trit::Zero],
+        "设计感受进了实测前三位"
+    );
+    println!("\n→ 十一条断言成立");
 }

@@ -3,6 +3,8 @@
 //! 用 `Oracle::sampled_behavior` 拿网络自身行为当判据——这样**不关心网络对不对**，
 //! 只关心结构好不好，正是设计判断要问的问题。
 
+use trit_wspace::Trit;
+use trit_wspace::affect::Affect;
 use trit_wspace::design::{
     COUPLING_LIMIT, DesignOptions, DesignReading, FRAGILITY_LIMIT, LOAD_LIMIT, REDUNDANCY_LIMIT,
     SPECIFICITY_FLOOR, design,
@@ -31,6 +33,28 @@ fn single_pillar() -> Net {
 fn reading_of(net: &Net) -> DesignReading {
     let oracle = Oracle::sampled_behavior(net, 2, 16, 7).expect("oracle");
     design(net, &oracle, &DesignOptions::default()).expect("design")
+}
+
+/// 一份「六维全过」的读数，用来测判据与感受映射的边界。
+fn clean_reading() -> DesignReading {
+    DesignReading {
+        coupling: 0.0,
+        load: 0.0,
+        fragility: 0.0,
+        redundancy: 0.0,
+        specificity: 1.0,
+        tension: 0.0,
+        pairs: 10,
+        interactive: 0,
+        rows: 4,
+        params: 20,
+        sampled: false,
+        heaviest: None,
+        fragile: Vec::new(),
+        redundant: Vec::new(),
+        loosest: None,
+        conflicts: Vec::new(),
+    }
 }
 
 /// 1. 分散承重：没有一行占掉一半以上。
@@ -112,24 +136,7 @@ fn single_layer_has_no_hidden_rows() {
 /// 6. `is_sound` 受六条判据共同约束——任何一条单独越界都要判死。
 #[test]
 fn is_sound_respects_every_limit() {
-    let base = DesignReading {
-        coupling: 0.0,
-        load: 0.0,
-        fragility: 0.0,
-        redundancy: 0.0,
-        specificity: 1.0,
-        tension: 0.0,
-        pairs: 10,
-        interactive: 0,
-        rows: 4,
-        params: 20,
-        sampled: false,
-        heaviest: None,
-        fragile: Vec::new(),
-        redundant: Vec::new(),
-        loosest: None,
-        conflicts: Vec::new(),
-    };
+    let base = clean_reading();
     assert!(base.is_sound());
     for broken in [
         DesignReading {
@@ -206,4 +213,53 @@ fn coupling_reading_is_consistent() {
             assert_eq!(reading.coupling, 0.0, "没有可比的对时耦合不该凭空产生");
         }
     }
+}
+
+/// 10. 完美结构：愉悦 / 平静 / 掌控。
+#[test]
+fn perfect_structure_feels_settled() {
+    assert_eq!(
+        clean_reading().to_affect(),
+        Affect::new(Trit::Pos, Trit::Zero, Trit::Pos)
+    );
+}
+
+/// 11. 单点支柱：不悦（硬病灶）、紧张（≥3 维越界）、知道问题在哪（Dominance 为 Zero）。
+#[test]
+fn pillar_feels_uneasy() {
+    let reading = reading_of(&single_pillar());
+    let feel = reading.to_affect();
+    assert_eq!(feel.pleasure, Trit::Neg, "硬病灶 → 不悦：{reading:?}");
+    assert_eq!(feel.arousal, Trit::Pos, "至少三维越界才会紧张");
+    assert_eq!(
+        feel.dominance,
+        Trit::Zero,
+        "有病灶但指得到坐标——知道问题在哪，还没掌控"
+    );
+}
+
+/// 12. 只有软病灶：说不出好还是不好（愉悦是 `Zero`，不是 `Neg`）。
+#[test]
+fn soft_breach_is_only_awkward() {
+    let reading = DesignReading {
+        coupling: COUPLING_LIMIT,
+        ..clean_reading()
+    };
+    let feel = reading.to_affect();
+    assert_eq!(feel.pleasure, Trit::Zero, "软病灶不该报成「不悦」");
+    assert_eq!(feel.arousal, Trit::Zero, "只有一维越界，不算紧张");
+}
+
+/// 13. 有病灶又指不到坐标 → 失控（Dominance 是 `Neg`）。
+#[test]
+fn unlocatable_problem_feels_like_losing_control() {
+    let reading = DesignReading {
+        coupling: COUPLING_LIMIT,
+        ..clean_reading()
+    };
+    assert_eq!(
+        reading.to_affect().dominance,
+        Trit::Neg,
+        "越界了却说不出在哪，才叫失控"
+    );
 }

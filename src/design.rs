@@ -34,6 +34,7 @@
 //! 边界：能指出「结构上的问题」，判断不了「美」。目的本身（`Oracle`）是外面给的，
 //! 判据错了，结构再好也是对准了错误的目标。
 
+use crate::affect::Affect;
 use crate::attribution::{AttributeOptions, Attribution, EditMode, ParamRef, attribute};
 use crate::edit::Edit;
 use crate::error::Result;
@@ -182,6 +183,62 @@ impl DesignReading {
             "别扭：职责不清（specificity {:.2} < {:.2}），例如 {:?} 只会搅动无关样本",
             self.specificity, SPECIFICITY_FLOOR, self.loosest
         )
+    }
+
+    /// 把六维读数折成「对这份结构的感受」。
+    ///
+    /// **这是类比，不是测量。** PAD 描述情感，设计读数描述结构质量；把后者折成前者是
+    /// 我们的选择，规则写在这里、可以被反驳：
+    ///
+    /// | 维度 | 规则 |
+    /// |---|---|
+    /// | 愉悦 | 六维全过 → `Pos`；有硬病灶（单点 / 内耗 / 摆设）→ `Neg`；只有软病灶 → `Zero` |
+    /// | 唤醒 | 越界维度 ≥ 3 → `Pos`（紧张）；否则 `Zero`（平静） |
+    /// | 支配 | 没病灶 → `Pos`（掌控）；有病灶但能指到坐标 → `Zero`；指不到 → `Neg` |
+    ///
+    /// 这样的一个直接后果：**能指到坐标，比「没问题」更接近掌控**——有病灶但知道病灶在
+    /// 哪，`dominance` 是 `Zero`（知道但还没掌控），而不是 `Neg`（失控）。
+    #[must_use]
+    pub fn to_affect(&self) -> Affect {
+        let hard =
+            self.load >= LOAD_LIMIT || self.tension > 0.0 || self.redundancy >= REDUNDANCY_LIMIT;
+        let soft = self.coupling >= COUPLING_LIMIT
+            || self.fragility >= FRAGILITY_LIMIT
+            || self.specificity < SPECIFICITY_FLOOR;
+        let breaches = [
+            self.load >= LOAD_LIMIT,
+            self.coupling >= COUPLING_LIMIT,
+            self.fragility >= FRAGILITY_LIMIT,
+            self.redundancy >= REDUNDANCY_LIMIT,
+            self.specificity < SPECIFICITY_FLOOR,
+            self.tension > 0.0,
+        ]
+        .iter()
+        .filter(|breach| **breach)
+        .count();
+
+        let pleasure = if hard {
+            Trit::Neg
+        } else if soft {
+            Trit::Zero
+        } else {
+            Trit::Pos
+        };
+        let arousal = if breaches >= 3 { Trit::Pos } else { Trit::Zero };
+        let located = self.heaviest.is_some()
+            || self.loosest.is_some()
+            || !self.conflicts.is_empty()
+            || !self.redundant.is_empty()
+            || !self.fragile.is_empty();
+        let dominance = if breaches == 0 {
+            Trit::Pos
+        } else if located {
+            Trit::Zero
+        } else {
+            Trit::Neg
+        };
+
+        Affect::new(pleasure, arousal, dominance)
     }
 }
 
