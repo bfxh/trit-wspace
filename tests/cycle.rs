@@ -55,10 +55,10 @@ fn zero_width_is_rejected() {
     assert!(Cycle::new(0).is_err());
 }
 
-/// 3. 常量就是设计里的那五个断言与四拍。
+/// 3. 常量就是设计里的那六个断言与四拍。
 #[test]
 fn constants_match_the_design() {
-    assert_eq!(ASSERTIONS, 5);
+    assert_eq!(ASSERTIONS, 6);
     assert_eq!(TICKS, 4);
 }
 
@@ -307,7 +307,7 @@ fn first_autonomous_step_looks() {
 fn autonomous_run_learns_to_speak_then_rests() {
     let mut cycle = Cycle::new(4).expect("new");
     let mut world = ScriptWorld::new(vec![(Affect::new(P, P, N), A1.to_vec(), 0)]);
-    let actions: Vec<Action> = (0..9)
+    let actions: Vec<Action> = (0..10)
         .map(|_| cycle.autonomous_step(&mut world).expect("step").action)
         .collect();
 
@@ -326,7 +326,7 @@ fn autonomous_run_learns_to_speak_then_rests() {
             index + 1
         );
     }
-    assert_eq!(actions[8], Action::Reflect, "无盲区、无未知断言，就歇着");
+    assert_eq!(actions[9], Action::Reflect, "无盲区、无未知断言，就歇着");
     assert_eq!(cycle.self_model().ignorance(), 0, "它把自己的无知补完了");
     assert_eq!(world.asked, 3, "只有前三拍真的问过世界");
 }

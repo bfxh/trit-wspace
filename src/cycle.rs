@@ -89,8 +89,8 @@ use crate::snn::{Lif, SpikeTrace};
 use crate::taxonomy::{self, LabelQuality};
 use crate::trit::Trit;
 
-/// 实测断言表的位数：三位感受 + 一位记忆 + 一位标签。
-pub const ASSERTIONS: usize = 5;
+/// 实测断言表的位数：三位感受 + 一位记忆 + 一位标签 + 一位「我的行为有效吗」。
+pub const ASSERTIONS: usize = 6;
 
 /// 脉冲模拟的 tick 数。
 pub const TICKS: usize = 4;
@@ -556,6 +556,13 @@ impl Cycle {
                 Trit::Neg
             },
             if quality.is_sound() {
+                Trit::Pos
+            } else {
+                Trit::Neg
+            },
+            // 第六位：我的行为有效吗——由自我监视决定。
+            // 窗口没满时 `self_check` 恒为空，于是这一位是 `Pos`（暂时没发现问题）。
+            if self.self_check().is_empty() {
                 Trit::Pos
             } else {
                 Trit::Neg
