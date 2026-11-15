@@ -10,9 +10,9 @@ use std::fs;
 
 use trit_wspace::safetensors::{self, Weights};
 
-const DIM: usize = 32;
-const LAYERS: usize = 3;
-const VOCAB: usize = 1000;
+const DIM: usize = 768;
+const LAYERS: usize = 6;
+const VOCAB: usize = 50257;
 
 fn matvec(weights: &Weights, x: &[f32], bias: Option<&[f32]>) -> Vec<f32> {
     (0..weights.cols)
@@ -53,9 +53,12 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 }
 
 fn main() {
-    let path = "data/raw/tiny_gpt2.safetensors";
+    let path = "data/raw/distilgpt2.safetensors";
     let mut w: HashMap<String, Weights> = HashMap::new();
     for info in safetensors::list(path).expect("list") {
+        if info.shape.len() > 2 {
+            continue;
+        }
         let (weights, _) = safetensors::read_weights(path, &info.name).expect("read");
         w.insert(info.name, weights);
     }
@@ -162,6 +165,6 @@ fn main() {
             probs[*token]
         ));
     }
-    fs::write("data/raw/tiny_gpt2_softlabels.jsonl", &out).expect("write");
-    println!("  已写 data/raw/tiny_gpt2_softlabels.jsonl");
+    fs::write("data/raw/distilgpt2_softlabels.jsonl", &out).expect("write");
+    println!("  已写 data/raw/distilgpt2_softlabels.jsonl");
 }
