@@ -31,7 +31,7 @@ use trit_wspace::voice::{Brief, Issue, Template, Voice, audit, describe};
 
 const W: usize = 48;
 const D: usize = 16;
-const H: usize = 48;
+const H: usize = 128;
 const STEPS: usize = 3000;
 const BATCH: usize = 2;
 const LR: f32 = 0.05;
