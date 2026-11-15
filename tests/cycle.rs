@@ -7,6 +7,7 @@
 
 use trit_wspace::Trit;
 use trit_wspace::affect::Affect;
+use trit_wspace::blend::Blend;
 use trit_wspace::cycle::{ASSERTIONS, Cycle, Step, TICKS};
 use trit_wspace::motive::{Action, World};
 use trit_wspace::predict::Surprise;
@@ -461,4 +462,58 @@ fn unreadable_reading_makes_it_look_again() {
     assert_eq!(taught.self_model().ignorance(), 0);
     assert_eq!(taught.view().blind, 0, "读得准就没有盲区");
     assert_eq!(taught.choose().action, Action::Reflect, "于是它歇着");
+}
+
+/// 二十六. **矛盾影响行为**：三维全对立时，自主决策选「承认一边」。
+#[test]
+fn heavy_ambivalence_makes_it_resolve() {
+    let mut cycle = Cycle::new(4).expect("new");
+    for _ in 0..6 {
+        cycle.step(Affect::new(P, P, N), A1, 0).expect("step");
+    }
+    let step = cycle.step(Affect::new(P, P, N), A1, 0).expect("step");
+    cycle.commit(&step.correction).expect("commit");
+    assert_eq!(
+        cycle.self_model().ignorance(),
+        0,
+        "先把「说话」这个选项排除"
+    );
+
+    let torn = Blend::new()
+        .with(Affect::new(P, P, P), 2)
+        .with(Affect::new(N, N, N), 2);
+    cycle.feel(torn);
+    assert!((cycle.view().ambivalence - 1.0).abs() < 1e-9);
+    assert_eq!(
+        cycle.choose().action,
+        Action::Resolve,
+        "三维都在拉扯时，先解决矛盾"
+    );
+
+    let mut world = ScriptWorld::new(vec![(Affect::new(P, P, N), A1.to_vec(), 0)]);
+    let run = cycle.autonomous_step(&mut world).expect("step");
+    assert_eq!(run.action, Action::Resolve);
+    assert_eq!(run.resolved, 3, "三维都解了");
+    assert_eq!(cycle.blend().ambivalence(), 0.0, "矛盾消失");
+}
+
+/// 二十七. 矛盾解掉之后不再继续解——没有可解的不动手。
+#[test]
+fn resolved_ambivalence_stops_resolving() {
+    let mut cycle = Cycle::new(4).expect("new");
+    // 先跑几拍建立实测值、把盲区降下来；否则「看世界」永远比「解矛盾」值
+    for _ in 0..6 {
+        cycle.step(Affect::new(P, P, N), A1, 0).expect("step");
+    }
+    let torn = Blend::new()
+        .with(Affect::new(P, P, P), 2)
+        .with(Affect::new(N, N, N), 2);
+    cycle.feel(torn);
+    let mut world = ScriptWorld::new(vec![(Affect::new(P, P, N), A1.to_vec(), 0)]);
+    let first = cycle.autonomous_step(&mut world).expect("first");
+    assert_eq!(first.action, Action::Resolve, "矛盾重时先解矛盾");
+    assert_eq!(cycle.blend().ambivalence(), 0.0);
+
+    let again = cycle.autonomous_step(&mut world).expect("second");
+    assert_ne!(again.action, Action::Resolve, "已经没矛盾了，不该再解");
 }

@@ -18,6 +18,7 @@
 //! |---|---|---|
 //! | `Observe` | 削掉预测盲区（**期望值**，打个折） | 消耗世界的一拍 |
 //! | `Speak(i)` | 补上一条自我断言（**确定**，正好 1 位） | 改自己一次 |
+//! | `Resolve` | 消掉一维矛盾（`ambivalence × RESOLVE_GAIN`） | 丢掉那一维的另一侧 |
 //! | `Reflect` | 不动，不确定性不增不减 | 无 |
 //!
 //! 折扣与代价是**人给的先验**，不是它学出来的：
@@ -51,6 +52,12 @@ pub const OBSERVE_COST: f64 = 0.25;
 /// 改自己一条断言的代价。
 pub const SPEAK_COST: f64 = 0.1;
 
+/// 解决「一维矛盾」能消掉多少位不确定性。
+pub const RESOLVE_GAIN: f64 = 2.0;
+
+/// 承认一边的代价（丢掉另一侧的信息不是免费的）。
+pub const RESOLVE_COST: f64 = 0.3;
+
 /// 世界：它只能回答「这一拍你看到什么」，不替它决定看什么。
 pub trait World {
     /// 世界的一拍：这一拍测到的感受、观测模式、标签。
@@ -64,6 +71,8 @@ pub enum Action {
     Observe,
     /// 把第 `index` 条自我断言照实测补上。
     Speak(usize),
+    /// 在一维矛盾上「承认一边」——消掉矛盾，代价是丢掉另一侧。
+    Resolve,
     /// 什么都不做。
     Reflect,
 }
@@ -75,7 +84,8 @@ impl Action {
         match self {
             Self::Observe => 0,
             Self::Speak(_) => 1,
-            Self::Reflect => 2,
+            Self::Resolve => 2,
+            Self::Reflect => 3,
         }
     }
 
@@ -85,6 +95,7 @@ impl Action {
         match self {
             Self::Observe => "看一眼世界",
             Self::Speak(_) => "补一条自我描述",
+            Self::Resolve => "承认一边",
             Self::Reflect => "什么都不做",
         }
     }
@@ -102,7 +113,7 @@ pub struct Proposal {
 }
 
 /// 决策所需的最小状态视图——不依赖 `Cycle` 内部，便于单独测试。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
     /// 预测里有几位没把握（`Surprise::blind`）。
     pub blind: usize,
@@ -112,15 +123,17 @@ pub struct View {
     pub first_unknown: Option<usize>,
     /// 当前起点是否已被预测器见过。
     pub state_seen: bool,
+    /// 感受里的矛盾度（0..=1）——同一维度上 Pos 与 Neg 同时在场。
+    pub ambivalence: f64,
 }
 
 /// 给所有候选动作打分，按收益降序返回。
 ///
-/// 三种动作总是全部列出（`Speak` 只在有未知断言时出现），所以结果非空——
+/// 四个动作总是全部列出（`Speak` 只在有未知断言时出现），所以结果非空——
 /// 调用方总能拿到一个选择，包括「什么都不做」。
 #[must_use]
 pub fn propose(view: &View) -> Vec<Proposal> {
-    let mut proposals = Vec::with_capacity(3);
+    let mut proposals = Vec::with_capacity(4);
 
     if let Some(index) = view.first_unknown {
         proposals.push(Proposal {
@@ -129,6 +142,16 @@ pub fn propose(view: &View) -> Vec<Proposal> {
             rationale: "有一条关于自己的断言还是空白，照实测补上；收益是确定的",
         });
     }
+
+    proposals.push(Proposal {
+        action: Action::Resolve,
+        gain: view.ambivalence * RESOLVE_GAIN - RESOLVE_COST,
+        rationale: if view.ambivalence > 0.0 {
+            "有维度在互相拉扯，承认一边能把它消掉"
+        } else {
+            "没有矛盾可解，动手只会损失信息"
+        },
+    });
 
     let (gain, rationale) = if view.blind == 0 {
         (-OBSERVE_COST, "眼下没有盲区，看一眼纯粹是花钱")

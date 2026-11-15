@@ -29,6 +29,7 @@ fn action_text(action: Action) -> String {
     match action {
         Action::Observe => "看一眼世界".to_string(),
         Action::Speak(index) => format!("补第 {index} 条自我描述"),
+        Action::Resolve => "承认一边".to_string(),
         Action::Reflect => "什么都不做".to_string(),
     }
 }

@@ -166,3 +166,34 @@ fn blend_is_deterministic() {
     assert_eq!(build().ambivalence(), build().ambivalence());
     assert_eq!(build().to_affect(), build().to_affect());
 }
+
+/// 13. `resolve` 承认一边：等强时保留 `Pos`，矛盾度归零。
+#[test]
+fn resolve_keeps_the_stronger_side() {
+    let mut blend = Blend::new().with(happy(), 2).with(sad(), 2);
+    assert!(blend.ambivalence() > 0.0, "一开始是矛盾的");
+    assert!(blend.resolve(0), "愉悦维有对立，可以解");
+    assert_eq!(blend.ambivalence(), 0.0, "解完就不矛盾了");
+    assert_eq!(blend.strength_of(&happy()), 2, "等强时保留 Pos 一侧");
+    assert_eq!(blend.strength_of(&sad()), 0, "Neg 一侧被丢掉");
+}
+
+/// 14. 没有对立的维度不动——不能凭空丢掉东西。
+#[test]
+fn resolve_on_clean_dimension_is_noop() {
+    let mut blend = Blend::new().with(happy(), 2).with(tense(), 1);
+    assert!(!blend.resolve(0), "愉悦维只有 Pos，不矛盾");
+    assert_eq!(blend.count(), 2, "什么都不该丢");
+}
+
+/// 15. `resolve_all` 返回真正解决了几个维度。
+#[test]
+fn resolve_all_counts_dimensions() {
+    let mut blend = Blend::new()
+        .with(Affect::new(P, P, P), 2)
+        .with(Affect::new(N, N, N), 2);
+    assert!((blend.ambivalence() - 1.0).abs() < 1e-9);
+    assert_eq!(blend.resolve_all(), 3, "三维全对立，解三个");
+    assert_eq!(blend.ambivalence(), 0.0);
+    assert_eq!(blend.count(), 1, "只剩全正那一个（等强保留 Pos）");
+}

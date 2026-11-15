@@ -73,6 +73,7 @@
 use std::collections::HashSet;
 
 use crate::affect::Affect;
+use crate::blend::Blend;
 use crate::edit::{Journal, Patch};
 use crate::error::{Error, Result};
 use crate::memory::Memory;
@@ -153,7 +154,9 @@ pub struct Autonomous {
     pub rationale: &'static str,
     /// 预期能消掉多少位不确定性。
     pub expected_gain: f64,
-    /// 只有 `Observe` 会产生一次 `step`；`Speak` / `Reflect` 不消耗世界。
+    /// `Resolve` 真正解决了几个维度的矛盾（其他动作恒为 0）。
+    pub resolved: usize,
+    /// 只有 `Observe` 会产生一次 `step`；`Speak` / `Resolve` / `Reflect` 不消耗世界。
     pub step: Option<Step>,
 }
 
@@ -161,6 +164,7 @@ pub struct Autonomous {
 #[derive(Clone, Debug)]
 pub struct Cycle {
     affect: Affect,
+    blend: Blend,
     memory: Memory,
     self_model: SelfModel,
     lif: Lif,
@@ -188,6 +192,7 @@ impl Cycle {
         }
         Ok(Self {
             affect: Affect::neutral(),
+            blend: Blend::new(),
             memory: Memory::new(width),
             self_model: SelfModel::new(ASSERTIONS)?,
             lif: all_excitatory(ASSERTIONS, 3)?,
@@ -279,6 +284,17 @@ impl Cycle {
     #[must_use]
     pub fn monitor(&self) -> &Monitor {
         &self.monitor
+    }
+
+    /// 设置当前感受（混合形式）——这是「多投注意力」里情感的那一路。
+    pub fn feel(&mut self, blend: Blend) {
+        self.blend = blend;
+    }
+
+    /// 当前感受（混合）。
+    #[must_use]
+    pub fn blend(&self) -> &Blend {
+        &self.blend
     }
 
     /// 多通道自检：哪些行为「不对」。
@@ -427,6 +443,7 @@ impl Cycle {
                 .last_truth
                 .as_ref()
                 .is_some_and(|truth| self.predictor.seen(truth).unwrap_or(false)),
+            ambivalence: self.blend.ambivalence(),
         }
     }
 
@@ -451,6 +468,7 @@ impl Cycle {
     /// 世界的答案仍由 [`World`] 的实现决定——它能决定看什么，不能决定看到什么。
     pub fn autonomous_step(&mut self, world: &mut impl World) -> Result<Autonomous> {
         let choice = self.choose();
+        let mut resolved = 0usize;
         let step = match choice.action {
             Action::Observe => {
                 let (sense, observation, label) = world.observe();
@@ -470,12 +488,17 @@ impl Cycle {
                 self.self_model.claim(index, value)?;
                 None
             }
+            Action::Resolve => {
+                resolved = self.blend.resolve_all();
+                None
+            }
             Action::Reflect => None,
         };
         Ok(Autonomous {
             action: choice.action,
             rationale: choice.rationale,
             expected_gain: choice.gain,
+            resolved,
             step,
         })
     }

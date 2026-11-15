@@ -4,7 +4,8 @@
 //! 所以必须被测试钉住——换一个数，行为就会变，测试要立刻报警。
 
 use trit_wspace::motive::{
-    Action, OBSERVE_COST, OBSERVE_DISCOUNT, Proposal, SEEN_DISCOUNT, SPEAK_COST, View, propose,
+    Action, OBSERVE_COST, OBSERVE_DISCOUNT, Proposal, RESOLVE_COST, RESOLVE_GAIN, SEEN_DISCOUNT,
+    SPEAK_COST, View, propose,
 };
 
 fn choose(view: &View) -> Proposal {
@@ -19,6 +20,7 @@ fn first_step_must_look() {
         ignorance: 5,
         first_unknown: None, // 没有实测值，补不起来
         state_seen: false,
+        ambivalence: 0.0,
     };
     assert_eq!(choose(&view).action, Action::Observe);
 }
@@ -31,6 +33,7 @@ fn blindness_outweighs_speaking() {
         ignorance: 1,
         first_unknown: Some(0),
         state_seen: false,
+        ambivalence: 0.0,
     };
     let proposal = choose(&view);
     assert_eq!(proposal.action, Action::Observe);
@@ -46,6 +49,7 @@ fn partially_blind_seen_state_still_prefers_speaking() {
         ignorance: 1,
         first_unknown: Some(0),
         state_seen: true,
+        ambivalence: 0.0,
     };
     let proposal = choose(&view);
     assert_eq!(proposal.action, Action::Speak(0));
@@ -64,6 +68,7 @@ fn full_blindness_keeps_observing_even_if_state_seen() {
         ignorance: 1,
         first_unknown: Some(0),
         state_seen: true,
+        ambivalence: 0.0,
     };
     let proposal = choose(&view);
     assert_eq!(proposal.action, Action::Observe, "{proposal:?}");
@@ -80,6 +85,7 @@ fn nothing_to_do_means_rest() {
         ignorance: 0,
         first_unknown: None,
         state_seen: true,
+        ambivalence: 0.0,
     };
     assert_eq!(choose(&view).action, Action::Reflect);
 }
@@ -92,6 +98,7 @@ fn observing_without_blindness_costs_more_than_resting() {
         ignorance: 0,
         first_unknown: None,
         state_seen: false,
+        ambivalence: 0.0,
     };
     let proposals = propose(&view);
     let observe = proposals
@@ -110,9 +117,10 @@ fn proposals_are_sorted_by_gain_and_always_non_empty() {
         ignorance: 2,
         first_unknown: Some(1),
         state_seen: false,
+        ambivalence: 0.0,
     };
     let proposals = propose(&view);
-    assert_eq!(proposals.len(), 3, "看、说、不动三者都在");
+    assert_eq!(proposals.len(), 4, "看、说、解决、不动四者都在");
     for pair in proposals.windows(2) {
         assert!(
             pair[0].gain >= pair[1].gain,
@@ -135,6 +143,7 @@ fn every_proposal_carries_a_rationale() {
         ignorance: 3,
         first_unknown: Some(0),
         state_seen: false,
+        ambivalence: 0.0,
     };
     for proposal in propose(&view) {
         assert!(!proposal.rationale.is_empty(), "{proposal:?}");
@@ -167,6 +176,54 @@ fn choice_is_deterministic() {
         ignorance: 1,
         first_unknown: Some(4),
         state_seen: false,
+        ambivalence: 0.0,
     };
     assert_eq!(propose(&view), propose(&view));
+}
+
+/// 9. 没有矛盾时，`Resolve` 是净亏，不会被选。
+#[test]
+fn resolve_is_a_loss_without_conflict() {
+    let view = View {
+        blind: 0,
+        ignorance: 0,
+        first_unknown: None,
+        state_seen: true,
+        ambivalence: 0.0,
+    };
+    let resolve = propose(&view)
+        .into_iter()
+        .find(|proposal| proposal.action == Action::Resolve)
+        .expect("Resolve 总在候选里");
+    assert!(resolve.gain < 0.0, "没有矛盾，承认一边只会丢信息");
+    assert_eq!(choose(&view).action, Action::Reflect);
+}
+
+/// 10. **矛盾重时先解决矛盾**：三维全对立压过「补一条自我描述」。
+#[test]
+fn heavy_ambivalence_wins_over_speaking() {
+    let view = View {
+        blind: 0,
+        ignorance: 1,
+        first_unknown: Some(0),
+        state_seen: true,
+        ambivalence: 1.0,
+    };
+    let proposal = choose(&view);
+    assert_eq!(proposal.action, Action::Resolve, "{proposal:?}");
+    let expected = RESOLVE_GAIN - RESOLVE_COST;
+    assert!((proposal.gain - expected).abs() < 1e-9, "{proposal:?}");
+}
+
+/// 11. 矛盾轻时，忍着去补自己更值——「不是所有不舒服都值得动手」。
+#[test]
+fn mild_ambivalence_loses_to_speaking() {
+    let view = View {
+        blind: 0,
+        ignorance: 1,
+        first_unknown: Some(0),
+        state_seen: true,
+        ambivalence: 1.0 / 3.0,
+    };
+    assert_eq!(choose(&view).action, Action::Speak(0), "轻度矛盾可以忍");
 }

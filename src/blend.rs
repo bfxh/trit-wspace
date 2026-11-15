@@ -106,23 +106,26 @@ impl Blend {
     /// `Neg` 感受，就算这一维在拉扯。
     #[must_use]
     pub fn ambivalence(&self) -> f64 {
+        self.conflict_dims() as f64 / DIMS as f64
+    }
+
+    /// 有几维在互相拉扯。
+    fn conflict_dims(&self) -> usize {
         let active = self.active();
-        let mut conflicts = 0usize;
-        for dim in 0..DIMS {
-            let mut positive = false;
-            let mut negative = false;
-            for (affect, _) in &active {
-                match affect.encode()[dim] {
-                    Trit::Pos => positive = true,
-                    Trit::Neg => negative = true,
-                    Trit::Zero => {}
+        (0..DIMS)
+            .filter(|dim| {
+                let mut positive = false;
+                let mut negative = false;
+                for (affect, _) in &active {
+                    match affect.encode()[*dim] {
+                        Trit::Pos => positive = true,
+                        Trit::Neg => negative = true,
+                        Trit::Zero => {}
+                    }
                 }
-            }
-            if positive && negative {
-                conflicts += 1;
-            }
-        }
-        conflicts as f64 / DIMS as f64
+                positive && negative
+            })
+            .count()
     }
 
     /// 最强的那一种感受。
@@ -197,6 +200,62 @@ impl Blend {
     #[must_use]
     pub fn strength_of(&self, affect: &Affect) -> u8 {
         self.strengths[index(affect)]
+    }
+
+    /// 在一维上「承认一边」：保留强度更大的一侧，把另一侧的感受清掉。
+    ///
+    /// 等强时保留 `Pos` 一侧（`>=`），这是我们的取舍——保守的选择。
+    /// 返回是否真的发生了取舍（那一维本来没有对立就不动）。
+    pub fn resolve(&mut self, dim: usize) -> bool {
+        if dim >= DIMS {
+            return false;
+        }
+        let all = Affect::all();
+        let mut positive: Vec<usize> = Vec::new();
+        let mut negative: Vec<usize> = Vec::new();
+        for (state, affect) in all.iter().enumerate() {
+            if self.strengths[state] == 0 {
+                continue;
+            }
+            match affect.encode()[dim] {
+                Trit::Pos => positive.push(state),
+                Trit::Neg => negative.push(state),
+                Trit::Zero => {}
+            }
+        }
+        if positive.is_empty() || negative.is_empty() {
+            return false;
+        }
+        let pos_weight: u32 = positive
+            .iter()
+            .map(|state| u32::from(self.strengths[*state]))
+            .sum();
+        let neg_weight: u32 = negative
+            .iter()
+            .map(|state| u32::from(self.strengths[*state]))
+            .sum();
+        let losers = if pos_weight >= neg_weight {
+            negative
+        } else {
+            positive
+        };
+        for state in losers {
+            self.strengths[state] = 0;
+        }
+        true
+    }
+
+    /// 每维都试着承认一边，返回**矛盾维度减少了几维**。
+    ///
+    /// 注意：清掉某一维的少数派时，如果那个感受在其他维上也是少数派，它会**整体**
+    /// 被清掉，于是那些维度的对立一并消失。所以返回值看的是「矛盾维度减少了多少」，
+    /// 不是「`resolve` 成功调用了几次」。
+    pub fn resolve_all(&mut self) -> usize {
+        let before = self.conflict_dims();
+        for dim in 0..DIMS {
+            self.resolve(dim);
+        }
+        before - self.conflict_dims()
     }
 }
 
