@@ -652,6 +652,40 @@ MLP 用 2 字线索能到 36%，注意力做不到，说明瓶颈不在「能不
 **下一步**：三值版加到 20000 步，看能否追平 f32；若追平，说明三值在语言层可行，
 只是训练预算问题；若追不平，说明三值在字符级语言模型上损失太大。
 
+### 11.16 从开源模型提取 → 软标签：管线验证（2026-11-16）
+
+**目标**：为蒸馏准备「teacher 的输出」。先把「读开源模型 → 前向 → 软标签」这条管线跑通。
+
+**管线**（两个示例）：
+
+1. `examples/model_extract.rs`：读 safetensors → 张量清单（64 个）→ 提取 embedding
+   （`transformer.wte.weight`，1000×32）→ 写数据集
+   `data/raw/tiny_gpt2_embedding.jsonl`（1000 条，token → 前 8 维）。
+2. `examples/teacher_logits.rs`：同一份权重 → GPT-2 tiny 前向（3 层、单头因果注意力）→
+   logits → softmax → 软标签 `data/raw/tiny_gpt2_softlabels.jsonl`（top-8）。
+
+**读数**（tiny-random-gpt2）：
+
+```text
+token    7｜p = 0.001603
+token  392｜p = 0.001398
+token  446｜p = 0.001380
+...（全部挤在 1/1000 = 0.001 附近）
+```
+
+**关键发现**：`hf-internal-testing/tiny-random-gpt2` 是**随机初始化**的测试模型，
+没有学到任何知识——所以概率接近均匀。
+
+**这意味着**：
+
+1. 管线是通的（能读、能算、能写数据集）；
+2. 但它**不能当真 teacher**——软标签接近均匀，蒸馏不出东西；
+3. 要真正蒸馏，下一步必须换**训练过的**开源模型（`distilgpt2`、`Qwen2.5-0.5B` 等）。
+
+**下一步**：下载 `distilgpt2`（约 350 MB），用同一套代码提取软标签，
+再用它们训练三值 student（蒸馏）。
+
+
 
 
 
