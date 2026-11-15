@@ -93,6 +93,7 @@ pub mod mcp;
 mod mcp_tools;
 pub mod merge;
 pub mod net;
+pub mod neuro_check;
 pub mod ops;
 pub mod optical;
 pub mod optical_write;
