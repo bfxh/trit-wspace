@@ -1,0 +1,70 @@
+//! 设计感的演示：同一套判据，一个结构说「看不出毛病」，一个点名到坐标。
+//!
+//! 两个网络都能算出输出——**「能不能用」不是这里的判据**。判据只问一件事：
+//! 改起来贵不贵，有没有单点。这正是 `diagnose` 与 `design` 的分工。
+
+use trit_wspace::design::{DesignOptions, DesignReading, LOAD_LIMIT, design};
+use trit_wspace::net::{Layer, Net};
+use trit_wspace::oracle::Oracle;
+
+/// 四个隐藏单元各连一种输入组合，每个都承重、互不覆盖。
+fn scattered() -> Net {
+    let hidden = Layer::new(4, 2, &[1, 1, 1, -1, -1, 1, -1, -1], &[-1, 0, 0, 1]).expect("hidden");
+    let out = Layer::new(1, 4, &[1, 1, 1, 1], &[0]).expect("out");
+    Net::new(vec![hidden, out]).expect("net")
+}
+
+/// 只有第 0 个隐藏单元有非零权重：一行扛下全部。
+fn single_pillar() -> Net {
+    let hidden = Layer::new(4, 2, &[1, 1, 0, 0, 0, 0, 0, 0], &[0, 0, 0, 0]).expect("hidden");
+    let out = Layer::new(1, 4, &[1, 1, 1, 1], &[0]).expect("out");
+    Net::new(vec![hidden, out]).expect("net")
+}
+
+fn report(title: &str, net: &Net, oracle: &Oracle) -> DesignReading {
+    let reading = design(net, oracle, &DesignOptions::default()).expect("design");
+    println!("--- {title} ---");
+    println!(
+        "  隐藏行 {}｜load {:.2}｜coupling {:.2}（{}/{} 对非独立）",
+        reading.rows, reading.load, reading.coupling, reading.interactive, reading.pairs
+    );
+    println!("  结论：{}", reading.verdict());
+    reading
+}
+
+fn main() {
+    let reference = scattered();
+    let oracle = Oracle::sampled_behavior(&reference, 2, 16, 7).expect("oracle");
+
+    let good = report("分散承重", &reference, &oracle);
+    let bad = report("单点支柱", &single_pillar(), &oracle);
+
+    println!("\n两段都「别扭」，但病灶不同：");
+    println!(
+        "  · 分散承重：load {:.0}%（承重没问题），coupling {:.0}%（改一处牵动别处）",
+        good.load * 100.0,
+        good.coupling * 100.0
+    );
+    println!(
+        "  · 单点支柱：load {:.0}%（一行扛全部，且没有替代）",
+        bad.load * 100.0
+    );
+    println!("\n设计判断不是「好/坏」二分，而是「哪里别扭、能不能指到坐标」。");
+    println!("共享输出层的结构天然高耦合——这不是 bug，是这类拓扑的性质。");
+    println!("`diagnose` 不会说这些，因为它只问「能不能用」。");
+
+    // 可复跑断言
+    assert!(good.load < LOAD_LIMIT, "承重是分散的：{}", good.load);
+    assert!(bad.load >= LOAD_LIMIT, "一行扛全部应超过上限：{}", bad.load);
+    assert!(!good.is_sound(), "耦合把它拖下水了");
+    assert!(!bad.is_sound());
+    assert!(
+        !good.verdict().contains("承担了隐藏层"),
+        "分散结构不该被说成单点支柱：{}",
+        good.verdict()
+    );
+    let verdict = bad.verdict();
+    assert!(verdict.contains("第 0 层第 0 行"), "{verdict}");
+    assert_ne!(good.verdict(), verdict, "两个结构的病灶不同");
+    println!("\n→ 七条断言成立");
+}

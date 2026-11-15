@@ -66,6 +66,7 @@ pub mod cost;
 pub mod cycle;
 pub mod dare;
 pub mod delta;
+pub mod design;
 pub mod diagnose;
 pub mod distribution;
 pub mod domain;
