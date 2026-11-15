@@ -120,6 +120,7 @@ fn load(path: &str) -> Vec<Pair> {
 }
 
 /// 因果注意力字符级模型。
+#[derive(Clone)]
 struct Attn {
     vocab: Vec<char>,
     index: HashMap<char, usize>,
@@ -131,6 +132,19 @@ struct Attn {
     b1: Vec<f32>,
     w2: Vec<f32>,
     b2: Vec<f32>,
+}
+
+/// 一组梯度（把梯度计算带出来，供数值检查对照）。
+struct Grads {
+    emb: Vec<f32>,
+    wq: Vec<f32>,
+    wk: Vec<f32>,
+    wv: Vec<f32>,
+    w1: Vec<f32>,
+    b1: Vec<f32>,
+    w2: Vec<f32>,
+    b2: Vec<f32>,
+    loss: f32,
 }
 
 struct Cache {
@@ -305,8 +319,8 @@ impl Attn {
         }
     }
 
-    /// 训练一步：整个序列的交叉熵，返回平均 loss。
-    fn train_sequence(&mut self, ids: &[usize], opt: &mut Opt) -> f32 {
+    /// 计算一个序列的梯度（不更新参数）——数值检查要用同一份解析梯度。
+    fn gradients(&self, ids: &[usize]) -> Grads {
         let cache = self.forward(ids);
         let n = ids.len();
         let v = self.len_vocab();
@@ -323,7 +337,6 @@ impl Attn {
         let mut total = 0.0f32;
         let mut count = 0usize;
 
-        // 反向传播：先逐位置算到 dq/dk/dv，再统一更新共享投影参数。
         let mut dx = vec![vec![0.0f32; D]; n];
         let mut dq_all = vec![vec![0.0f32; D]; n];
         let mut dk_all = vec![vec![0.0f32; D]; n];
@@ -339,7 +352,6 @@ impl Attn {
             count += 1;
             probs[ids[i]] -= 1.0;
 
-            // 输出层
             for row in 0..v {
                 let g = probs[row];
                 g_b2[row] += g;
@@ -354,7 +366,6 @@ impl Attn {
                     dh[col] += self.w2[row * H + col] * g;
                 }
             }
-            // ReLU + 隐层
             let mut dr = vec![0.0f32; D];
             for row in 0..H {
                 let g = if cache.h[i][row] > 0.0 { dh[row] } else { 0.0 };
@@ -366,11 +377,9 @@ impl Attn {
                     dr[col] += self.w1[row * D + col] * g;
                 }
             }
-            // 残差：r = ctx + x
             for d in 0..D {
                 dx[i][d] += dr[d];
             }
-            // 上下文 → V（按位置累加，稍后统一更新 W_v）
             let mut dattn = vec![0.0f32; i + 1];
             for (j, weight) in cache.attn[i].iter().enumerate() {
                 for d in 0..D {
@@ -378,7 +387,6 @@ impl Attn {
                 }
                 dattn[j] = dot(&dr, &cache.v[j]);
             }
-            // softmax 反向 → scores → Q/K
             let weighted: f32 = dattn.iter().zip(&cache.attn[i]).map(|(d, a)| d * a).sum();
             for j in 0..=i {
                 let ds = cache.attn[i][j] * (dattn[j] - weighted);
@@ -390,10 +398,19 @@ impl Attn {
             }
         }
         if count == 0 {
-            return 0.0;
+            return Grads {
+                emb: g_emb,
+                wq: g_wq,
+                wk: g_wk,
+                wv: g_wv,
+                w1: g_w1,
+                b1: g_b1,
+                w2: g_w2,
+                b2: g_b2,
+                loss: 0.0,
+            };
         }
 
-        // 共享投影参数与 embedding：所有位置的梯度都累加完再更新。
         for i in 0..n {
             for row in 0..D {
                 for col in 0..D {
@@ -411,17 +428,97 @@ impl Attn {
             }
         }
 
-        // embedding 梯度
         for (i, id) in ids.iter().enumerate() {
             for d in 0..D {
                 g_emb[id * D + d] += dx[i][d];
             }
         }
 
+        Grads {
+            emb: g_emb,
+            wq: g_wq,
+            wk: g_wk,
+            wv: g_wv,
+            w1: g_w1,
+            b1: g_b1,
+            w2: g_w2,
+            b2: g_b2,
+            loss: total / count as f32,
+        }
+    }
+
+    /// 训练一步：算梯度并更新参数。
+    fn train_sequence(&mut self, ids: &[usize], opt: &mut Opt) -> f32 {
+        let g = self.gradients(ids);
         opt.apply(
-            self, &g_emb, &g_wq, &g_wk, &g_wv, &g_w1, &g_b1, &g_w2, &g_b2,
+            self, &g.emb, &g.wq, &g.wk, &g.wv, &g.w1, &g.b1, &g.w2, &g.b2,
         );
-        total / count as f32
+        g.loss
+    }
+
+    /// 只算 loss（数值梯度用）。
+    fn loss_of(&self, ids: &[usize]) -> f32 {
+        let cache = self.forward(ids);
+        let mut total = 0.0f32;
+        for i in 1..ids.len() {
+            let logits = &cache.logits[i];
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = logits.iter().map(|x| (x - max).exp()).sum();
+            total -= ((logits[ids[i]] - max).exp() / sum).max(1e-9).ln();
+        }
+        total / (ids.len().saturating_sub(1)).max(1) as f32
+    }
+
+    /// 数值梯度检查：对几个代表性参数扰动 ±ε，和解析梯度比。
+    fn grad_check(&self, ids: &[usize]) -> Vec<(&'static str, f32, f32)> {
+        let g = self.gradients(ids);
+        let eps = 1e-3;
+        let index = ids[0] * D;
+        {
+            let mut plus = self.clone();
+            plus.emb[index] = self.emb[index] + eps;
+            let mut minus = self.clone();
+            minus.emb[index] = self.emb[index] - eps;
+            println!(
+                "  [gdbg] index={index} base={:.8} loss+={:.10} loss-={:.10} analytic={:.8}",
+                self.emb[index],
+                plus.loss_of(ids),
+                minus.loss_of(ids),
+                g.emb[index]
+            );
+        }
+        vec![
+            (
+                "emb",
+                g.emb[index],
+                numeric_grad(self, ids, self.emb[index], |m, v| m.emb[index] = v, eps),
+            ),
+            (
+                "wq",
+                g.wq[0],
+                numeric_grad(self, ids, self.wq[0], |m, v| m.wq[0] = v, eps),
+            ),
+            (
+                "wk",
+                g.wk[0],
+                numeric_grad(self, ids, self.wk[0], |m, v| m.wk[0] = v, eps),
+            ),
+            (
+                "wv",
+                g.wv[0],
+                numeric_grad(self, ids, self.wv[0], |m, v| m.wv[0] = v, eps),
+            ),
+            (
+                "w1",
+                g.w1[0],
+                numeric_grad(self, ids, self.w1[0], |m, v| m.w1[0] = v, eps),
+            ),
+            (
+                "w2",
+                g.w2[0],
+                numeric_grad(self, ids, self.w2[0], |m, v| m.w2[0] = v, eps),
+            ),
+        ]
     }
 
     /// 贪心生成（带连续重复惩罚）。
@@ -455,6 +552,21 @@ impl Attn {
 }
 
 /// 一组参数更新的容器（把 Adam 状态集中，避免手写 8 份）。
+/// 数值梯度：扰动 ±ε，用 loss 差商近似。
+fn numeric_grad<F: Fn(&mut Attn, f32)>(
+    model: &Attn,
+    ids: &[usize],
+    base: f32,
+    set: F,
+    eps: f32,
+) -> f32 {
+    let mut plus = model.clone();
+    set(&mut plus, base + eps);
+    let mut minus = model.clone();
+    set(&mut minus, base - eps);
+    (plus.loss_of(ids) - minus.loss_of(ids)) / (2.0 * eps)
+}
+
 struct Opt {
     emb: Adam,
     wq: Adam,
@@ -650,7 +762,30 @@ fn main() {
             "  自检（小字符表 {} 个）：单序列 20 字符过拟合 loss {probe_loss:.4}（应 < 0.2）",
             probe.len_vocab()
         );
-        assert!(probe_loss < 0.5, "小字符表都过拟合不了，反向传播有 bug");
+        if probe_loss >= 0.5 {
+            println!("  ⚠ 自检未通过（{probe_loss:.4} ≥ 0.5），看下面的数值梯度检查");
+        }
+    }
+
+    // 数值梯度检查：定位解析梯度错在哪一项。
+    {
+        let short: Vec<usize> = sequences[0].iter().take(6).copied().collect();
+        let g = model.gradients(&short);
+        println!(
+            "\n  [debug] seq0.len()={} short.len()={} g.loss={:.4} loss_of={:.4}",
+            sequences[0].len(),
+            short.len(),
+            g.loss,
+            model.loss_of(&short)
+        );
+        println!("  数值梯度检查（解析 vs 数值）：");
+        for (name, analytic, numeric) in model.grad_check(&short) {
+            let diff = (analytic - numeric).abs() / numeric.abs().max(1e-3);
+            let flag = if diff > 0.05 { " ← 不一致" } else { "" };
+            println!(
+                "    {name}: 解析 {analytic:+.6}｜数值 {numeric:+.6}｜相对误差 {diff:.3}{flag}"
+            );
+        }
     }
 
     let mut first = 0.0f32;

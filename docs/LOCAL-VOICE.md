@@ -555,6 +555,20 @@ cargo run --release -p trit-wspace --example voice_reason
 代码：`examples/voice_attn.rs`。自检断言阈值是 0.5，会 panic——**这是故意的**，
 防止拿坏实现跑出假读数。
 
+**数值梯度检查（追加，2026-11-16）**：已实现 `grad_check`（扰动 ±ε 对比解析梯度）。
+
+```text
+[gdbg] index=24 base=-0.09448425 loss+=7.3317155838 loss-=7.3317155838 analytic=0.00000000
+```
+
+扰动 `emb[BOS][0]` 的 ±ε，`loss+` 与 `loss-` **10 位小数完全相同**，解析梯度也是 `0`。
+这证明 **loss 对上下文 embedding 完全不敏感**——注意力输出没有真正进入损失路径
+（`r = ctx + x` 里的 ctx 要么是 0，要么根本没用上）。这是结构性错误，不是调参能解决的。
+
+`examples/voice_attn.rs` 里保留了 `grad_check` 与 debug 打印，方便下一步定位；
+**在 `loss+` 与 `loss-` 能分开之前，不做任何训练、不引用任何注意力读数。**
+
+
 
 
 
