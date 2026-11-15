@@ -104,5 +104,26 @@ LLM 的提议能力，同时用 trit-wspace 的穷举与回滚兜底——这正
 **验证面**：MCP 工具 33 → 37，`mcp` 测试 22/22；`domain` 4/4；`oracle::max_run` 5/5；
 lib 层 `cargo clippy -D warnings` 零告警。
 
-**未兑现的一条**：2.1 的接受率目前只有工具，还没有在**真实外部提议**上跑过读数
-（建议用 `classifier_sts_*` 的错分样本当提议集，跑一次 `wsp_propose_score`）。
+**2.1 真实读数（2026-11-15，`examples/propose_score_real.rs`）**
+
+原计划用 `classifier_sts_*` 的错分样本当提议集，但该实验需要外部 BERT 工件
+（`model.safetensors` + `vocab.txt` + `test.tsv`），本机没有。改用**真实的 MiniLM
+三值张量**（`_scratch/minilm-wsp-20261112`）作为工件、确定性三值激励作为验证集、
+`learned::gradient_scores`（STE 反向传播）作为外部提议器、`repair` 作裁判：
+
+| 量 | 读数 |
+|---|---|
+| 工件 | `0000-embeddings.LayerNorm.bias.wsp`（arch `[384, 1]`，385 trit） |
+| 验证集 | 8 个样本（确定性三值激励） |
+| 注入一处翻转后 | `before_loss = 2` |
+| 梯度提议 | 770 条候选，取 top-16 |
+| `repair` 裁判 | 找到 1 条编辑的零失配补丁 |
+| **接受率** | **6/16**（6 条不同坐标） |
+| **与 repair 逐字一致** | **0/16** |
+
+核心结论：梯度 top-16 给出了 **6 条有效解**，但没有一条与穷举最优补丁逐字相同。
+所以「一致率」必须按**是否等价**读，不能按逐字相同读——否则会把 6 条有效解
+统计成 0 条，严重低估提议器的真实可用性。
+
+仍是半个缺口：这是 LayerNorm 张量，不是 STS 分类任务的错分样本。补齐 STS 工件后
+可用同一脚本重跑（`cargo run --release --example propose_score_real`）。
