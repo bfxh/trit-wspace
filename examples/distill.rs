@@ -717,18 +717,19 @@ fn main() {
                 let window = Lm::window_of(&seq[..t], pad);
                 let (x, h, logits, s1, s2) = student.forward(&window, true);
                 let (_, _, t_logits, _, _) = teacher.forward(&window, false);
-                let p_t = Lm::softmax(&t_logits);
-                let p_s = Lm::softmax(&logits);
-                let kl: f32 = p_t
+                // 直接回归 teacher 的 logits（MSE），避开 softmax 饱和。
+                let dlogits: Vec<f32> = logits
                     .iter()
-                    .zip(&p_s)
-                    .map(|(pt, ps)| pt * (pt.max(1e-9).ln() - ps.max(1e-9).ln()))
+                    .zip(&t_logits)
+                    .map(|(s, t)| 2.0 * (s - t) / v as f32)
+                    .collect();
+                let loss: f32 = logits
+                    .iter()
+                    .zip(&t_logits)
+                    .map(|(s, t)| (s - t) * (s - t) / v as f32)
                     .sum();
-                total += kl;
+                total += loss;
                 count += 1;
-
-                // dKL/dlogits_s = p_s - p_t
-                let dlogits: Vec<f32> = p_s.iter().zip(&p_t).map(|(ps, pt)| ps - pt).collect();
                 // 诊断：软目标 vs 硬目标的梯度范数（只打一次）
                 if step == 0 && t == 1 {
                     let soft_l1: f32 = dlogits.iter().map(|x| x.abs()).sum();
