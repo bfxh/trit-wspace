@@ -8,6 +8,7 @@
 use trit_wspace::Trit;
 use trit_wspace::affect::Affect;
 use trit_wspace::cycle::{ASSERTIONS, Cycle, Step, TICKS};
+use trit_wspace::motive::{Action, World};
 use trit_wspace::predict::Surprise;
 
 const P: Trit = Trit::Pos;
@@ -265,4 +266,115 @@ fn blindness_shrinks_as_it_learns() {
     assert_eq!(blind[5], 0);
     let errors: usize = steps.iter().map(|step| step.surprise.error).sum();
     assert_eq!(errors, 4, "全程只在该惊讶的那一拍惊讶过一次");
+}
+
+/// 一个按脚本回答的世界，并记录被问了几次。
+struct ScriptWorld {
+    script: Vec<(Affect, Vec<Trit>, usize)>,
+    asked: usize,
+}
+
+impl ScriptWorld {
+    fn new(script: Vec<(Affect, Vec<Trit>, usize)>) -> Self {
+        assert!(!script.is_empty(), "脚本至少一条");
+        Self { script, asked: 0 }
+    }
+}
+
+impl World for ScriptWorld {
+    fn observe(&mut self) -> (Affect, Vec<Trit>, usize) {
+        self.asked += 1;
+        let index = (self.asked - 1).min(self.script.len() - 1);
+        self.script[index].clone()
+    }
+}
+
+/// 十七. 第一拍必看：没有实测值就没有可补的断言。
+#[test]
+fn first_autonomous_step_looks() {
+    let mut cycle = Cycle::new(4).expect("new");
+    let mut world = ScriptWorld::new(vec![(Affect::new(P, P, N), A1.to_vec(), 0)]);
+    let run = cycle.autonomous_step(&mut world).expect("step");
+    assert_eq!(run.action, Action::Observe);
+    assert!(run.step.is_some(), "看了世界才有一拍读数");
+    assert_eq!(world.asked, 1);
+    assert!(!run.rationale.is_empty());
+}
+
+/// 十八. **自主的完整形状**：先看两拍 → 逐条补自己 → 无事可做就歇着。
+#[test]
+fn autonomous_run_learns_to_speak_then_rests() {
+    let mut cycle = Cycle::new(4).expect("new");
+    let mut world = ScriptWorld::new(vec![(Affect::new(P, P, N), A1.to_vec(), 0)]);
+    let actions: Vec<Action> = (0..9)
+        .map(|_| cycle.autonomous_step(&mut world).expect("step").action)
+        .collect();
+
+    assert_eq!(actions[0], Action::Observe, "没有实测值，只能先看");
+    assert_eq!(actions[1], Action::Observe, "对下一拍还全盲，再看一眼");
+    assert_eq!(
+        actions[2],
+        Action::Observe,
+        "起点见过了，但它的去向我还没把握透——继续看"
+    );
+    for index in 0..ASSERTIONS {
+        assert_eq!(
+            actions[3 + index],
+            Action::Speak(index),
+            "第 {} 条断言该被补上",
+            index + 1
+        );
+    }
+    assert_eq!(actions[8], Action::Reflect, "无盲区、无未知断言，就歇着");
+    assert_eq!(cycle.self_model().ignorance(), 0, "它把自己的无知补完了");
+    assert_eq!(world.asked, 3, "只有前三拍真的问过世界");
+}
+
+/// 十九. 补自己不消耗世界：`Speak` 不向世界要观测。
+#[test]
+fn speaking_does_not_consume_the_world() {
+    let mut cycle = Cycle::new(4).expect("new");
+    let mut world = ScriptWorld::new(vec![(Affect::new(P, P, N), A1.to_vec(), 0)]);
+    cycle.autonomous_step(&mut world).expect("observe 1");
+    cycle.autonomous_step(&mut world).expect("observe 2");
+    cycle.autonomous_step(&mut world).expect("observe 3");
+    let asked = world.asked;
+
+    let run = cycle.autonomous_step(&mut world).expect("speak");
+    assert!(matches!(run.action, Action::Speak(_)), "{:?}", run.action);
+    assert_eq!(world.asked, asked, "补自己不该再问世界");
+    assert!(run.step.is_none(), "没有看，就没有新的一拍读数");
+}
+
+/// 二十. 同样的运行两次给出同样的动作序列（确定性）。
+#[test]
+fn autonomous_run_is_deterministic() {
+    fn run() -> Vec<Action> {
+        let mut cycle = Cycle::new(4).expect("new");
+        let mut world = ScriptWorld::new(vec![(Affect::new(P, P, N), A1.to_vec(), 0)]);
+        (0..10)
+            .map(|_| cycle.autonomous_step(&mut world).expect("step").action)
+            .collect()
+    }
+    assert_eq!(run(), run());
+}
+
+/// 二十一. 歇着的确什么都不改：拍数、记忆、自我描述都不动。
+#[test]
+fn resting_changes_nothing() {
+    let mut cycle = Cycle::new(4).expect("new");
+    let mut world = ScriptWorld::new(vec![(Affect::new(P, P, N), A1.to_vec(), 0)]);
+    for _ in 0..9 {
+        cycle.autonomous_step(&mut world).expect("step");
+    }
+    let ticks = cycle.ticks();
+    let stored = cycle.memory().stored();
+    let claims = cycle.self_model().bits();
+
+    let run = cycle.autonomous_step(&mut world).expect("step");
+    assert_eq!(run.action, Action::Reflect);
+    assert!(run.step.is_none());
+    assert_eq!(cycle.ticks(), ticks);
+    assert_eq!(cycle.memory().stored(), stored);
+    assert_eq!(cycle.self_model().bits(), claims);
 }

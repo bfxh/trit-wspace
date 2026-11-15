@@ -42,8 +42,19 @@
 //! 发放；**两条同号断言同时注入才会点燃**。于是放电数是「这一拍它的自我描述有
 //! 多少内部一致」的指纹——而不是又一个与前面无关的模块。
 //!
+//! ## 自主：自己选下一步
+//!
+//! [`Cycle::autonomous_step`] 不再接收 `(sense, observation, label)`——它自己看
+//! [`Cycle::view`]，按 `crate::motive` 的收益排序选一个动作。世界的答案仍由
+//! [`World`] 的实现决定：**它能决定看什么，不能决定看到什么**。
+//!
+//! 三件事因此第一次连起来：盲区大就去看（好奇）、自我描述有空就补（自知）、
+//! 两样都没有就歇着（不瞎忙）。而「什么时候算够」是人给的三条先验参数——
+//! 参见 `crate::motive` 的 `OBSERVE_DISCOUNT` / `OBSERVE_COST` / `SPEAK_COST`。
+//!
 //! 边界：这是一次**运行**，不是一个人。它串起了五个子系统并给出可复算的读数，
-//! 不产生主观体验；能说「我没想到会这样」，说不出「我知道为什么会这样」。
+//! 不产生主观体验；能说「我没想到会这样」，说不出「我知道为什么会这样」；
+//! 能自己决定做什么，不能自己决定要什么。
 
 use std::collections::HashSet;
 
@@ -51,6 +62,7 @@ use crate::affect::Affect;
 use crate::edit::{Journal, Patch};
 use crate::error::{Error, Result};
 use crate::memory::Memory;
+use crate::motive::{self, Action, Proposal, View, World};
 use crate::predict::{Predictor, Surprise};
 use crate::self_model::SelfModel;
 use crate::snn::{Lif, SpikeTrace};
@@ -116,6 +128,19 @@ impl Step {
     }
 }
 
+/// 一次自主决策的结果：选了什么、为什么、以及（如果看了）那一拍的读数。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Autonomous {
+    /// 选中的动作。
+    pub action: Action,
+    /// 为什么选它。
+    pub rationale: &'static str,
+    /// 预期能消掉多少位不确定性。
+    pub expected_gain: f64,
+    /// 只有 `Observe` 会产生一次 `step`；`Speak` / `Reflect` 不消耗世界。
+    pub step: Option<Step>,
+}
+
 /// 一个把五件器官串起来的运行体。
 #[derive(Clone, Debug)]
 pub struct Cycle {
@@ -124,6 +149,7 @@ pub struct Cycle {
     self_model: SelfModel,
     lif: Lif,
     predictor: Predictor,
+    last_surprise: Surprise,
     last_truth: Option<Vec<Trit>>,
     observed: Vec<(Vec<Trit>, usize)>,
     ticks: usize,
@@ -147,6 +173,7 @@ impl Cycle {
             self_model: SelfModel::new(ASSERTIONS)?,
             lif: all_excitatory(ASSERTIONS, 3)?,
             predictor: Predictor::new(ASSERTIONS)?,
+            last_surprise: Surprise::default(),
             last_truth: None,
             observed: Vec::new(),
             ticks: 0,
@@ -184,6 +211,7 @@ impl Cycle {
                 blind: ASSERTIONS,
             },
         };
+        self.last_surprise = surprise;
         if let Some(previous) = self.last_truth.take() {
             self.predictor.learn(&previous, &truth)?;
         }
@@ -256,6 +284,85 @@ impl Cycle {
     #[must_use]
     pub fn predictor(&self) -> &Predictor {
         &self.predictor
+    }
+
+    /// 决策所需的状态视图。
+    ///
+    /// 还没有任何实测值时，`blind` 报满（它对下一拍确实一无所知）、
+    /// `first_unknown` 为 `None`（没有实测值就补不起来），于是只能去看。
+    #[must_use]
+    pub fn view(&self) -> View {
+        let has_truth = self.last_truth.is_some();
+        View {
+            blind: if has_truth {
+                self.last_surprise.blind
+            } else {
+                ASSERTIONS
+            },
+            ignorance: self.self_model.ignorance(),
+            first_unknown: if has_truth {
+                self.self_model
+                    .bits()
+                    .iter()
+                    .position(|trit| *trit == Trit::Zero)
+            } else {
+                None
+            },
+            state_seen: self
+                .last_truth
+                .as_ref()
+                .is_some_and(|truth| self.predictor.seen(truth).unwrap_or(false)),
+        }
+    }
+
+    /// 所有候选动作，按预期收益降序。
+    #[must_use]
+    pub fn propose(&self) -> Vec<Proposal> {
+        motive::propose(&self.view())
+    }
+
+    /// 选中收益最高的动作。
+    #[must_use]
+    pub fn choose(&self) -> Proposal {
+        self.propose()
+            .into_iter()
+            .next()
+            .expect("propose 恒至少返回一个动作")
+    }
+
+    /// **自主一拍**：自己决定做什么，不再由外面喂观测。
+    ///
+    /// `Observe` 才会向世界要一拍；`Speak` 只改自己；`Reflect` 什么都不做。
+    /// 世界的答案仍由 [`World`] 的实现决定——它能决定看什么，不能决定看到什么。
+    pub fn autonomous_step(&mut self, world: &mut impl World) -> Result<Autonomous> {
+        let choice = self.choose();
+        let step = match choice.action {
+            Action::Observe => {
+                let (sense, observation, label) = world.observe();
+                Some(self.step(sense, &observation, label)?)
+            }
+            Action::Speak(index) => {
+                let truth = self.last_truth.as_ref().ok_or(Error::Shape {
+                    what: "truth for speak",
+                    expected: ASSERTIONS,
+                    got: 0,
+                })?;
+                let value = *truth.get(index).ok_or(Error::OutOfBounds {
+                    layer: 0,
+                    row: index,
+                    col: 0,
+                })?;
+                self.self_model.claim(index, value)?;
+                None
+            }
+            Action::Reflect => None,
+        };
+        Ok(Autonomous {
+            action: choice.action,
+            rationale: choice.rationale,
+            expected_gain: choice.gain,
+            step,
+        })
     }
 
     /// 已跑了几拍。
