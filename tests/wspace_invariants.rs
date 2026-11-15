@@ -20,7 +20,7 @@ use trit_wspace::oracle::{Behavior, Oracle};
 use trit_wspace::program::{Program, Script, ScriptReport};
 use trit_wspace::repair::{RepairOptions, repair};
 use trit_wspace::shard::ShardedLog;
-use trit_wspace::snn::{Lif, enumerate_dedup};
+use trit_wspace::snn::{Lif, enumerate_dedup, prune_rows, prune_trits};
 use trit_wspace::to_wsp2;
 use trit_wspace::to_wsp3;
 use trit_wspace::to_wsp4;
@@ -1331,4 +1331,168 @@ fn precheck_does_not_reject_repairable_net() {
         .expect("repair")
         .expect("应能修好");
     assert_eq!(found.after_loss, 0);
+}
+
+// ===== 第十五批：SNN readout 与剪枝 =====
+
+/// 4 神经元环 0→1→2→3→0，阈值 1（输入直接点燃）。
+fn ring_lif() -> Lif {
+    let n = 4;
+    let mut w = vec![0i8; n * n];
+    for i in 0..n {
+        w[i * n + (i + 1) % n] = 1;
+    }
+    Lif::new(w, 1).expect("lif")
+}
+
+/// 只有 0→1 一条突触，阈值 2：1 号必须靠「输入 + 突触」才点燃。
+fn propagation_lif() -> Lif {
+    let n = 4;
+    let mut w = vec![0i8; n * n];
+    w[n] = 1;
+    Lif::new(w, 2).expect("lif")
+}
+
+/// 67. 脉冲率与符号 readout：rate 是净脉冲/ticks，readout 是符号化。
+#[test]
+fn snn_rate_and_sign_readout() {
+    let lif = ring_lif();
+    let trace = lif.run(&[1, 0, 0, 0], 20);
+    let rate = trace.rate(20);
+    assert_eq!(rate.len(), lif.n);
+    for (i, value) in rate.iter().enumerate() {
+        let want = f64::from(trace.spikes[i]) / 20.0;
+        assert!((value - want).abs() < 1e-12, "rate 应为净脉冲/ticks");
+    }
+    let readout = trace.readout();
+    assert_eq!(readout.len(), lif.n);
+    for (i, value) in readout.iter().enumerate() {
+        let want = match trace.spikes[i].cmp(&0) {
+            std::cmp::Ordering::Greater => Trit::Pos,
+            std::cmp::Ordering::Less => Trit::Neg,
+            std::cmp::Ordering::Equal => Trit::Zero,
+        };
+        assert_eq!(*value, want, "readout 是净脉冲符号");
+    }
+    assert_eq!(trace.rate(0), vec![0.0; lif.n], "0 tick 不得除零");
+}
+
+/// 68. `Lif → Net → Lif` 往返：突触矩阵、神经元数、阈值都保持不变。
+#[test]
+fn snn_to_net_roundtrip() {
+    let lif = propagation_lif();
+    let net = lif.to_net().expect("to_net");
+    assert_eq!(net.depth(), 1);
+    assert_eq!(net.input_dim(), lif.n);
+    assert_eq!(net.output_dim(), lif.n);
+    let back = Lif::from_net(&net, lif.th).expect("from_net");
+    assert_eq!(back.w, lif.w);
+    assert_eq!(back.n, lif.n);
+    assert_eq!(back.th, lif.th);
+}
+
+/// 69. `Lif::oracle` 的期望输出必须等于直接 `run(...).readout()`。
+#[test]
+fn snn_oracle_matches_direct_readout() {
+    let lif = propagation_lif();
+    let inputs = vec![vec![1, 1, 0, 0], vec![1, 0, 0, 0], vec![0, 0, 0, 0]];
+    let oracle = lif.oracle(&inputs, 6).expect("oracle");
+    assert_eq!(oracle.len(), inputs.len());
+    for (i, input) in inputs.iter().enumerate() {
+        assert_eq!(
+            oracle.outputs()[i],
+            lif.run(input, 6).readout(),
+            "Oracle 期望输出必须与直接 readout 一致"
+        );
+    }
+    assert_eq!(
+        oracle.inputs()[0],
+        vec![Trit::Pos, Trit::Pos, Trit::Zero, Trit::Zero],
+        "输入也必须三值化后原样保留"
+    );
+}
+
+/// 70. 超出 `{-1,0,+1}` 的 SNN 输入必须报错，不静默截断。
+#[test]
+fn snn_oracle_rejects_non_ternary_input() {
+    let lif = ring_lif();
+    assert!(lif.oracle(&[vec![2, 0, 0, 0]], 5).is_err());
+    assert!(lif.oracle(&[vec![0, 0, 0]], 5).is_err(), "维度不符也要报错");
+}
+
+/// 71. 行级剪枝：整行清零、其他行不动、`Journal` 可逐位回滚。
+#[test]
+fn prune_rows_clears_whole_row_and_rolls_back() {
+    let lif = ring_lif();
+    let net = lif.to_net().expect("net");
+    let before = checksum(&net);
+    let mut work = net.clone();
+    let patch = prune_rows(&net, &[1]).expect("plan");
+    let journal = patch.apply(&mut work).expect("apply");
+    let layer = work.layer(0).expect("layer");
+    for col in 0..lif.n {
+        assert_eq!(
+            layer.trit(1, col),
+            Some(Trit::Zero),
+            "第 1 行应整行清零（col={col}）"
+        );
+    }
+    assert_eq!(layer.trit(0, 1), Some(Trit::Pos), "其他行不受影响");
+    journal.undo(&mut work);
+    assert_eq!(checksum(&work), before, "行级剪枝必须逐位可回滚");
+}
+
+/// 72. 逐点精修：只清一个突触，其余不动，同样可回滚。
+#[test]
+fn prune_trits_clears_single_cell_and_rolls_back() {
+    let lif = ring_lif();
+    let net = lif.to_net().expect("net");
+    let before = checksum(&net);
+    let mut work = net.clone();
+    let patch = prune_trits(&net, &[(0, 1)]).expect("plan");
+    let journal = patch.apply(&mut work).expect("apply");
+    let layer = work.layer(0).expect("layer");
+    assert_eq!(layer.trit(0, 1), Some(Trit::Zero));
+    assert_eq!(layer.trit(1, 2), Some(Trit::Pos), "其他突触不动");
+    journal.undo(&mut work);
+    assert_eq!(checksum(&work), before);
+}
+
+/// 73. 后置条件闭环：剪掉传播突触 → 行为改变；`program` 补回后必须恢复原行为。
+#[test]
+fn program_restores_snn_behavior_after_prune() {
+    let lif = propagation_lif();
+    let inputs = vec![vec![1, 1, 0, 0], vec![1, 0, 0, 0], vec![0, 0, 0, 0]];
+    let oracle = lif.oracle(&inputs, 6).expect("oracle");
+    let net = lif.to_net().expect("net");
+    let want = Behavior::of(&net, &oracle).expect("behavior");
+
+    let mut pruned = net.clone();
+    prune_rows(&net, &[1])
+        .expect("plan")
+        .apply(&mut pruned)
+        .expect("prune");
+    assert_ne!(
+        Behavior::of(&pruned, &oracle).expect("behavior"),
+        want,
+        "剪掉唯一传播突触后 Net 行为应改变"
+    );
+
+    let restore = Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 1,
+        col: 0,
+        to: Trit::Pos,
+    }]);
+    let report = Program::new("restore", restore)
+        .require_after(want.clone())
+        .run(&mut pruned, &oracle)
+        .expect("run");
+    assert!(report.applied && !report.rolled_back && report.after_ok);
+    assert_eq!(checksum(&pruned), checksum(&net), "补回后应逐位等于原网络");
+    assert_eq!(
+        Behavior::of(&pruned, &oracle).expect("behavior"),
+        want,
+        "补回后 Net 行为应完全恢复"
+    );
 }

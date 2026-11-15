@@ -4,7 +4,11 @@
 //! - **tick 维度穷举**：[`exhaustive_traces`] 枚举输入组合的完整脉冲轨迹；
 //! - **脉冲 readout**：[`SpikeTrace`] 给出净脉冲数与首次发放时刻。
 
+use crate::edit::{Edit, Patch};
 use crate::error::{Error, Result};
+use crate::net::{Layer, Net};
+use crate::oracle::Oracle;
+use crate::trit::Trit;
 
 /// 三值突触网络（离散 LIF）。
 #[derive(Clone, Debug, PartialEq)]
@@ -148,6 +152,141 @@ pub fn enumerate_dedup(
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
+impl SpikeTrace {
+    /// 每神经元的脉冲率（净脉冲数 / tick 数）。
+    ///
+    /// `ticks == 0` 时返回全零（避免除零，也避免把「没跑」当成「没发放」）。
+    #[must_use]
+    pub fn rate(&self, ticks: usize) -> Vec<f64> {
+        if ticks == 0 {
+            return vec![0.0; self.spikes.len()];
+        }
+        let ticks = ticks as f64;
+        self.spikes.iter().map(|&s| f64::from(s) / ticks).collect()
+    }
+
+    /// 符号化 readout：净脉冲为正 → `Pos`、为负 → `Neg`、为零 → `Zero`。
+    ///
+    /// 这是把 SNN 轨迹接到 [`Oracle`] 上的桥：`Oracle` 的期望输出是三值，
+    /// 而轨迹是整数计数。
+    #[must_use]
+    pub fn readout(&self) -> Vec<Trit> {
+        self.spikes.iter().map(|&s| Trit::sign_of(s)).collect()
+    }
+}
+
+impl Lif {
+    /// 突触矩阵 → 单层 [`Net`]（偏置全零），供 `patch` / `repair` / `program` 使用。
+    pub fn to_net(&self) -> Result<Net> {
+        let bias = vec![0i8; self.n];
+        let layer = Layer::new(self.n, self.n, &self.w, &bias)?;
+        Net::new(vec![layer])
+    }
+
+    /// 从单层 [`Net`] 取回突触矩阵；要求方阵。
+    pub fn from_net(net: &Net, threshold: i32) -> Result<Self> {
+        if net.depth() != 1 {
+            return Err(Error::Shape {
+                what: "depth",
+                expected: 1,
+                got: net.depth(),
+            });
+        }
+        let layer = net.layer(0).expect("depth 已检查");
+        if layer.rows() != layer.cols() {
+            return Err(Error::Shape {
+                what: "square",
+                expected: layer.rows(),
+                got: layer.cols(),
+            });
+        }
+        let w: Vec<i8> = layer.trits().iter().map(|t| t.to_i8()).collect();
+        Self::new(w, threshold)
+    }
+
+    /// 把 SNN 在给定输入上的行为变成 [`Oracle`]。
+    ///
+    /// `inputs` 的每一维必须落在 `{-1,0,+1}`（`Oracle` 的输入域是三值），
+    /// `ticks` 全部样本统一。期望输出就是当前网络自身的 [`SpikeTrace::readout`]，
+    /// 所以可以直接拿它做 `program` 的前置/后置条件，或用 `repair` 修突触。
+    pub fn oracle(&self, inputs: &[Vec<i32>], ticks: usize) -> Result<Oracle> {
+        let mut trit_inputs = Vec::with_capacity(inputs.len());
+        let mut outputs = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            if input.len() != self.n {
+                return Err(Error::Shape {
+                    what: "input",
+                    expected: self.n,
+                    got: input.len(),
+                });
+            }
+            let mut row = Vec::with_capacity(input.len());
+            for &value in input {
+                row.push(match value {
+                    -1 => Trit::Neg,
+                    0 => Trit::Zero,
+                    1 => Trit::Pos,
+                    other => {
+                        return Err(Error::Wire(format!("SNN 输入必须是 -1/0/+1，得到 {other}")));
+                    }
+                });
+            }
+            outputs.push(self.run(input, ticks).readout());
+            trit_inputs.push(row);
+        }
+        Oracle::new(trit_inputs, outputs)
+    }
+}
+
+/// 行级剪枝计划：把这些「后级神经元」的整行突触清零。
+///
+/// 只生成**计划**，不自动应用——调用方用 [`Patch::apply`] 执行，反悔时用
+/// [`crate::edit::Journal::undo`] 逐位还原。行级是一等粒度：一次编辑覆盖
+/// 一个神经元的所有前级突触，编辑数不会随 `n` 爆炸。
+pub fn prune_rows(net: &Net, rows: &[usize]) -> Result<Patch> {
+    let layer = net.layer(0).ok_or(Error::OutOfBounds {
+        layer: 0,
+        row: 0,
+        col: 0,
+    })?;
+    let cols = layer.cols();
+    let edits = rows
+        .iter()
+        .map(|&row| Edit::FillTile {
+            layer: 0,
+            row_start: row,
+            rows: 1,
+            col_start: 0,
+            cols,
+            to: Trit::Zero,
+        })
+        .collect();
+    Ok(Patch::new(edits))
+}
+
+/// 逐点精修计划：清零指定的单个突触（`(row, col)`）。
+///
+/// 用于行级剪枝之后的小幅回补——行级太粗、逐点太碎时取中间粒度。
+pub fn prune_trits(net: &Net, cells: &[(usize, usize)]) -> Result<Patch> {
+    if net.layer(0).is_none() {
+        return Err(Error::OutOfBounds {
+            layer: 0,
+            row: 0,
+            col: 0,
+        });
+    }
+    let edits = cells
+        .iter()
+        .map(|&(row, col)| Edit::SetTrit {
+            layer: 0,
+            row,
+            col,
+            to: Trit::Zero,
+        })
+        .collect();
+    Ok(Patch::new(edits))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
