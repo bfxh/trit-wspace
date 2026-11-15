@@ -1,0 +1,277 @@
+//! 一次完整运行：把感受、记忆、标签自检、自我描述、脉冲接成一条通路。
+//!
+//! 之前几件「器官」各自能跑、各自有判据，但从来没有在同一次运行里互相喂过。
+//! 这里把它们串起来，顺序是有依赖的，不是并列的调用清单：
+//!
+//! ```text
+//! 观测 x + 感受 sense + 标签 label
+//!      │
+//!      ├─→ Memory::store(x)           记忆写入
+//!      │     └─→ Memory::recall(x)    召回（验证写入）
+//!      │           └─→ 「我记得住东西」= stored > 0
+//!      ├─→ taxonomy::check(已见对象)  标签自检
+//!      │     └─→ 「我的标签站得住」= is_sound()
+//!      │
+//!      └─→ 实测断言表 truth
+//!            = [愉悦, 唤醒, 支配, 记得住, 标签站得住]
+//!              │
+//!              ├─→ SelfModel::mismatch/correct   说错了几位、要改哪几位
+//!              └─→ Lif::run(truth, 4)            放电读数
+//! ```
+//!
+//! ## 一条纪律：运行不擅自改写自我描述
+//!
+//! [`Cycle::step`] 只**报告** `truth` 与 `correction`，不改自己。要改必须显式
+//! [`Cycle::commit`]，改了还能 [`Cycle::revert`] 撤销。自我模型的价值就在这一步
+//! 是可选的——如果每拍都自动改正，「它对自己说了什么」就没有独立地位了。
+//!
+//! ## 脉冲那一步的语义
+//!
+//! 五个神经元全兴奋互连（自反馈为 0）、阈值 3：单条断言的注入只有 ±1，不足以
+//! 发放；**两条同号断言同时注入才会点燃**。于是放电数是「这一拍它的自我描述有
+//! 多少内部一致」的指纹——而不是又一个与前面无关的模块。
+//!
+//! 边界：这是一次**运行**，不是一个人。它串起了四个子系统并给出可复算的读数，
+//! 不产生主观体验。
+
+use std::collections::HashSet;
+
+use crate::affect::Affect;
+use crate::edit::{Journal, Patch};
+use crate::error::{Error, Result};
+use crate::memory::Memory;
+use crate::self_model::SelfModel;
+use crate::snn::{Lif, SpikeTrace};
+use crate::taxonomy::{self, LabelQuality};
+use crate::trit::Trit;
+
+/// 实测断言表的位数：三位感受 + 一位记忆 + 一位标签。
+pub const ASSERTIONS: usize = 5;
+
+/// 脉冲模拟的 tick 数。
+pub const TICKS: usize = 4;
+
+/// 一次 `step` 之后的全部读数。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Step {
+    /// 第几拍（从 1 开始）。
+    pub tick: usize,
+    /// 这一拍测到的感受。
+    pub affect: Affect,
+    /// 从记忆召回的模式。
+    pub recalled: Vec<Trit>,
+    /// 召回是否与写入的模式逐位相同。
+    pub recall_exact: bool,
+    /// 已见过的对象数（标签自检的样本量）。
+    pub objects: usize,
+    /// 已用过的不同标签数。
+    pub labels: usize,
+    /// 标签体系诊断。
+    pub label_quality: LabelQuality,
+    /// 实测断言表：`[愉悦, 唤醒, 支配, 记得住, 标签站得住]`。
+    pub truth: Vec<Trit>,
+    /// 它自己的说法（自我描述）。
+    pub claims: Vec<Trit>,
+    /// 说错了几位（`Zero` 不计）。
+    pub mismatch: usize,
+    /// 覆盖率：明确声称的比例。
+    pub coverage: f64,
+    /// 照实测改正所需的补丁——**未施加**，由调用方决定。
+    pub correction: Patch,
+    /// 这一拍的放电读数。
+    pub trace: SpikeTrace,
+}
+
+impl Step {
+    /// 净脉冲总数（兴奋与抑制按绝对值累加）。
+    #[must_use]
+    pub fn spike_total(&self) -> usize {
+        self.trace
+            .spikes
+            .iter()
+            .map(|count| count.unsigned_abs() as usize)
+            .sum()
+    }
+
+    /// 是否没有说错。
+    #[must_use]
+    pub fn is_consistent(&self) -> bool {
+        self.mismatch == 0
+    }
+}
+
+/// 一个把四件器官串起来的运行体。
+#[derive(Clone, Debug)]
+pub struct Cycle {
+    affect: Affect,
+    memory: Memory,
+    self_model: SelfModel,
+    lif: Lif,
+    observed: Vec<(Vec<Trit>, usize)>,
+    ticks: usize,
+}
+
+impl Cycle {
+    /// 新建：记忆宽度 `width`、自我描述 `ASSERTIONS` 位、脉冲网络 `ASSERTIONS` 个神经元。
+    ///
+    /// 一开始什么都不知道（自我描述全 `Zero`），记忆为空，感受中性。
+    pub fn new(width: usize) -> Result<Self> {
+        if width == 0 {
+            return Err(Error::Shape {
+                what: "memory width",
+                expected: 1,
+                got: 0,
+            });
+        }
+        Ok(Self {
+            affect: Affect::neutral(),
+            memory: Memory::new(width),
+            self_model: SelfModel::new(ASSERTIONS)?,
+            lif: all_excitatory(ASSERTIONS, 3)?,
+            observed: Vec::new(),
+            ticks: 0,
+        })
+    }
+
+    /// 一拍：写记忆 → 召回 → 标签自检 → 实测断言 → 自我对照 → 放电。
+    ///
+    /// `sense` 是这一拍测到的感受（由调用方从行为反推），`observation` 是记忆宽度
+    /// 的观测模式，`label` 是给它打的标签。
+    pub fn step(&mut self, sense: Affect, observation: &[Trit], label: usize) -> Result<Step> {
+        // 先做可能失败的两步：出错时不留下「感受已改、记忆未写」的半更新状态。
+        self.memory.store(observation)?;
+        let recalled = self.memory.recall(observation, 20)?;
+        let recall_exact = recalled == observation;
+
+        self.affect = sense;
+
+        // 标签自检：累积的对象越多，诊断越有信息量。
+        self.observed.push((observation.to_vec(), label));
+        let quality = self.label_quality();
+
+        // 实测：全部由前面的器官产生，不是外部传进来的结论。
+        let truth = self.truth(&quality);
+
+        // 自我描述 vs 实测：只报告，不擅自改写。
+        let claims = self.self_model.bits();
+        let mismatch = self.self_model.mismatch(&truth)?;
+        let coverage = self.self_model.coverage();
+        let correction = self.self_model.correct(&truth)?;
+
+        // 脉冲：把断言表当注入电流。
+        let injection: Vec<i32> = truth.iter().map(|trit| i32::from(trit.to_i8())).collect();
+        let trace = self.lif.run(&injection, TICKS);
+
+        self.ticks += 1;
+        Ok(Step {
+            tick: self.ticks,
+            affect: self.affect,
+            recalled,
+            recall_exact,
+            objects: self.observed.len(),
+            labels: self.distinct_labels(),
+            label_quality: quality,
+            truth,
+            claims,
+            mismatch,
+            coverage,
+            correction,
+            trace,
+        })
+    }
+
+    /// 施加一次自我修正（通常是 `Step::correction`），返回可撤销的日志。
+    pub fn commit(&mut self, patch: &Patch) -> Result<Journal> {
+        self.self_model.apply(patch)
+    }
+
+    /// 撤销一次自我修正。
+    pub fn revert(&mut self, journal: Journal) {
+        self.self_model.undo(journal);
+    }
+
+    /// 让它主动声称一条断言（不经实测）。
+    pub fn claim(&mut self, index: usize, value: Trit) -> Result<Journal> {
+        self.self_model.claim(index, value)
+    }
+
+    /// 当前感受。
+    #[must_use]
+    pub fn affect(&self) -> Affect {
+        self.affect
+    }
+
+    /// 记忆。
+    #[must_use]
+    pub fn memory(&self) -> &Memory {
+        &self.memory
+    }
+
+    /// 自我模型。
+    #[must_use]
+    pub fn self_model(&self) -> &SelfModel {
+        &self.self_model
+    }
+
+    /// 已跑了几拍。
+    #[must_use]
+    pub fn ticks(&self) -> usize {
+        self.ticks
+    }
+
+    /// 已见过的对象（对象 → 标签）。
+    #[must_use]
+    pub fn observed(&self) -> &[(Vec<Trit>, usize)] {
+        &self.observed
+    }
+
+    /// 对已见对象做一次标签自检。
+    #[must_use]
+    pub fn label_quality(&self) -> LabelQuality {
+        let views: Vec<(&[Trit], usize)> = self
+            .observed
+            .iter()
+            .map(|(bits, label)| (bits.as_slice(), *label))
+            .collect();
+        taxonomy::check(&views)
+    }
+
+    /// 实测断言表。
+    #[must_use]
+    fn truth(&self, quality: &LabelQuality) -> Vec<Trit> {
+        vec![
+            self.affect.pleasure,
+            self.affect.arousal,
+            self.affect.dominance,
+            if self.memory.stored() > 0 {
+                Trit::Pos
+            } else {
+                Trit::Neg
+            },
+            if quality.is_sound() {
+                Trit::Pos
+            } else {
+                Trit::Neg
+            },
+        ]
+    }
+
+    /// 用过的不同标签数。
+    fn distinct_labels(&self) -> usize {
+        let labels: HashSet<usize> = self.observed.iter().map(|(_, label)| *label).collect();
+        labels.len()
+    }
+}
+
+/// `n` 个神经元全兴奋互连（自反馈为 0）、给定阈值。
+fn all_excitatory(n: usize, threshold: i32) -> Result<Lif> {
+    let mut weights = vec![0i8; n * n];
+    for row in 0..n {
+        for col in 0..n {
+            if row != col {
+                weights[row * n + col] = 1;
+            }
+        }
+    }
+    Lif::new(weights, threshold)
+}

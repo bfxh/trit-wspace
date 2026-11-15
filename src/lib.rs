@@ -63,6 +63,7 @@ pub mod cli;
 mod cli_audit;
 pub mod codec;
 pub mod cost;
+pub mod cycle;
 pub mod dare;
 pub mod delta;
 pub mod diagnose;
