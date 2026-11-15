@@ -5,7 +5,7 @@
 //! - **串扰预算**：相邻通道耦合 `c` 必须 < 0.5（相位桶间距 π 的一半），
 //!   再留噪声余量后取 **< 0.25** 为工程档。
 
-use crate::optical::OpticalDevice;
+use crate::optical::{OpticalDevice, noise};
 
 /// 写入协议：电压 ↔ 相位，外加相邻通道串扰。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,10 +56,46 @@ impl WriteProtocol {
     }
 }
 
+/// 串扰容差曲线：`c` 从 0 到 `max_c` 等距取 `steps` 档，返回每档的误判率。
+///
+/// 这是**模拟实测**——真实器件的 `c` 值需要硬件标定；本曲线给出「串扰到多少开始
+/// 失效」的容差范围，供器件选型对照。噪声按 `sigma` 逐样本叠加（LCG 确定性）。
+#[must_use]
+pub fn crosstalk_sweep(
+    gain: f64,
+    max_c: f64,
+    steps: usize,
+    sigma: f64,
+    trials: usize,
+    seed: u64,
+) -> Vec<(f64, f64)> {
+    let mut out = Vec::with_capacity(steps);
+    let denom = steps.max(2) - 1;
+    for step in 0..steps {
+        let c = max_c * step as f64 / denom as f64;
+        let p = WriteProtocol::new(gain, c);
+        let mut seed = seed.wrapping_add(step as u64);
+        let mut wrong = 0usize;
+        for _ in 0..trials {
+            for q in [1i8, -1] {
+                for nb in [1i8, -1] {
+                    let n = sigma * noise(&mut seed);
+                    if p.write_readback(q, nb, n) != q {
+                        wrong += 1;
+                    }
+                }
+            }
+        }
+        let total = (trials * 4).max(1);
+        out.push((c, wrong as f64 / total as f64));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optical::{CUTOFF, PHASE_NEG, noise};
+    use crate::optical::{CUTOFF, PHASE_NEG};
 
     /// 判据：无串扰、无噪声时，电压写回逐位还原。
     #[test]
@@ -137,5 +173,23 @@ mod tests {
     fn constants_are_consistent() {
         assert!(CUTOFF > 0.0);
         assert!((PHASE_NEG - std::f64::consts::PI).abs() < 1e-12);
+    }
+
+    /// 串扰容差曲线：c=0 零误判、c=0.5 有误判、误判率单调不减、工程档内零误判。
+    #[test]
+    fn crosstalk_sweep_shows_tolerance_curve() {
+        let curve = crosstalk_sweep(2.0, 0.5, 6, 0.0, 200, 7);
+        assert_eq!(curve.len(), 6);
+        assert_eq!(curve[0].1, 0.0, "c=0 应零误判");
+        let last = curve.last().expect("curve");
+        assert!(last.1 > 0.0, "c=0.5 应有误判: {last:?}");
+        for w in curve.windows(2) {
+            assert!(w[1].1 >= w[0].1 - 1e-9, "误判率应单调不减: {curve:?}");
+        }
+        for (c, rate) in &curve {
+            if *c < 0.25 {
+                assert_eq!(*rate, 0.0, "c={c} 在工程档内不该误判");
+            }
+        }
     }
 }
