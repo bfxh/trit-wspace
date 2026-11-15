@@ -262,6 +262,50 @@ impl Mcp {
                     })),
                 }
             }
+            "wsp_propose_score" => {
+                let net = load(args)?;
+                let oracle = required_oracle(args)?;
+                let raws = args
+                    .get("candidates")
+                    .and_then(Value::as_array)
+                    .ok_or("需要 candidates 数组")?;
+                let opts = RepairOptions {
+                    max_edits: opt_usize(args, "max_edits", 4),
+                    ..RepairOptions::default()
+                };
+                // 穷举/束搜索的最优补丁，用作「外部提议是否等价」的裁判
+                let best = ops::repair_net(&net, &oracle, &opts).map_err(err)?;
+                let mut accepted = 0usize;
+                let mut agreed = 0usize;
+                let mut details = Vec::with_capacity(raws.len());
+                for raw in raws {
+                    let patch = wire::patch_from_candidate(raw).map_err(err)?;
+                    let outcome = ops::apply_patch(&net, patch.clone(), Some(&oracle), false, true)
+                        .map_err(err)?;
+                    let ok = outcome.applied && !outcome.rolled_back;
+                    if ok {
+                        accepted += 1;
+                    }
+                    let agree = match &best {
+                        Some((found, _)) => found.patch.edits() == patch.edits(),
+                        None => false,
+                    };
+                    if agree {
+                        agreed += 1;
+                    }
+                    details.push(json!({
+                        "applied": ok,
+                        "rolled_back": outcome.rolled_back,
+                        "agrees_with_repair": agree,
+                    }));
+                }
+                Ok(json!({
+                    "total": raws.len(),
+                    "accepted": accepted,
+                    "agreed_with_repair": agreed,
+                    "details": details,
+                }))
+            }
             "wsp_propose" => {
                 let net = load(args)?;
                 let oracle = required_oracle(args)?;

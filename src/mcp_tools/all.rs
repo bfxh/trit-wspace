@@ -82,6 +82,17 @@ pub fn tools() -> Vec<Value> {
             &["oracle"],
         ),
         tool(
+            "wsp_propose_score",
+            "外部提议打分：逐条应用候选（前置/后置验证），统计接受率与与穷举 repair 的一致率",
+            json!({
+                "artifact": artifact(), "path": {"type": "string"},
+                "oracle": {"type": "object"},
+                "candidates": {"type": "array", "description": "外部提议列表，每项是 candidate（version=1 的 edits）"},
+                "max_edits": {"type": "integer", "description": "穷举 repair 的最大编辑数，默认 4"},
+            }),
+            &["oracle", "candidates"],
+        ),
+        tool(
             "wsp_propose",
             "实测单点/两编辑/三编辑组合的失配变化并按收益排序；不改工件",
             json!({
