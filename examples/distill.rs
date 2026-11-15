@@ -31,7 +31,7 @@ use trit_wspace::voice::{Brief, Issue, Template, Voice, audit, describe};
 const W: usize = 48;
 const D: usize = 16;
 const H: usize = 48;
-const STEPS: usize = 1000;
+const STEPS: usize = 3000;
 const BATCH: usize = 2;
 const LR: f32 = 0.01;
 const MAX_GEN: usize = 40;
@@ -225,6 +225,11 @@ struct Lm {
     b1: Vec<f32>,
     w2: Vec<f32>,
     b2: Vec<f32>,
+    /// 缓存的量化权重（每步只算一次，避免 forward + backward 重复量化）。
+    w1_q: Vec<f32>,
+    w2_q: Vec<f32>,
+    s1: f32,
+    s2: f32,
 }
 
 struct Adam {
@@ -272,14 +277,25 @@ impl Lm {
                 .map(|_| xorshift(&mut state) * 0.08)
                 .collect::<Vec<f32>>()
         };
+        let emb = scale(v * D);
+        let w1 = scale(H * W * D);
+        let b1 = vec![0.0; H];
+        let w2 = scale(v * H);
+        let b2 = vec![0.0; v];
+        let (w1_q, s1) = quantize(&w1);
+        let (w2_q, s2) = quantize(&w2);
         Self {
             vocab,
             index,
-            emb: scale(v * D),
-            w1: scale(H * W * D),
-            b1: vec![0.0; H],
-            w2: scale(v * H),
-            b2: vec![0.0; v],
+            emb,
+            w1,
+            b1,
+            w2,
+            b2,
+            w1_q,
+            w2_q,
+            s1,
+            s2,
         }
     }
 
@@ -302,11 +318,11 @@ impl Lm {
         for (pos, id) in window.iter().enumerate() {
             x[pos * D..(pos + 1) * D].copy_from_slice(&self.emb[id * D..(id + 1) * D]);
         }
-        // 教师用 f32 权重，学生用三值权重（BitNet b1.58）。
+        // 教师用 f32 权重，学生用缓存的量化权重（BitNet b1.58）。
         let (w1_q, s1) = if ternary {
-            quantize(&self.w1)
+            (self.w1_q.as_slice(), self.s1)
         } else {
-            (self.w1.clone(), 1.0)
+            (self.w1.as_slice(), 1.0)
         };
         let mut h = vec![0.0f32; H];
         for row in 0..H {
@@ -317,9 +333,9 @@ impl Lm {
             h[row] = sum.max(0.0);
         }
         let (w2_q, s2) = if ternary {
-            quantize(&self.w2)
+            (self.w2_q.as_slice(), self.s2)
         } else {
-            (self.w2.clone(), 1.0)
+            (self.w2.as_slice(), 1.0)
         };
         let v = self.len_vocab();
         let mut logits = vec![0.0f32; v];
@@ -331,6 +347,16 @@ impl Lm {
             logits[row] = sum;
         }
         (x, h, logits, s1, s2)
+    }
+
+    /// 重新量化权重（每步更新参数后调用一次）。
+    fn requantize(&mut self) {
+        let (w1_q, s1) = quantize(&self.w1);
+        let (w2_q, s2) = quantize(&self.w2);
+        self.w1_q = w1_q;
+        self.w2_q = w2_q;
+        self.s1 = s1;
+        self.s2 = s2;
     }
 
     fn softmax(logits: &[f32]) -> Vec<f32> {
@@ -698,8 +724,8 @@ fn main() {
 
                 // dKL/dlogits_s = p_s - p_t
                 let dlogits: Vec<f32> = p_s.iter().zip(&p_t).map(|(ps, pt)| ps - pt).collect();
-                let (w1_q, _) = quantize(&student.w1);
-                let (w2_q, _) = quantize(&student.w2);
+                let w1_q = &student.w1_q;
+                let w2_q = &student.w2_q;
                 for row in 0..v {
                     g_b2[row] += dlogits[row];
                     for col in 0..H {
@@ -745,6 +771,7 @@ fn main() {
         adam_b1.step(&mut student.b1, &g_b1);
         adam_w2.step(&mut student.w2, &g_w2);
         adam_b2.step(&mut student.b2, &g_b2);
+        student.requantize();
 
         let mean = total / count.max(1) as f32;
         if step == 0 {
