@@ -1,0 +1,755 @@
+//! 权重空间编程的不变量（性质测试）。
+//!
+//! 覆盖：编码往返、正 scale 不改行为、Patch+Journal 逐位回滚、repair 零失配、
+//! 领域窗口公式、SNN 轨迹确定性、序列级 `max_run`。
+
+use trit_wspace::codec::{checksum, from_wsp, to_wsp};
+use trit_wspace::domain;
+use trit_wspace::edit::{Edit, Patch};
+use trit_wspace::net::{Layer, Net};
+use trit_wspace::oracle::{Behavior, Oracle};
+use trit_wspace::repair::{RepairOptions, repair};
+use trit_wspace::snn::{Lif, enumerate_dedup};
+use trit_wspace::trit::Trit;
+use trit_wspace::{from_wsp2, from_wsp3, from_wsp4, to_wsp2, to_wsp3, to_wsp4};
+
+fn and_oracle(n: usize) -> Oracle {
+    Oracle::boolean_trit(n, |x| {
+        if x.iter().all(|&v| v == Trit::Pos) {
+            Trit::Pos
+        } else {
+            Trit::Neg
+        }
+    })
+    .expect("oracle")
+}
+
+fn and_net(n: usize) -> Net {
+    let w = vec![1i8; n];
+    let b = vec![-1i8];
+    Net::new(vec![Layer::new(1, n, &w, &b).expect("layer")]).expect("net")
+}
+
+/// 1. WSP1 往返：行为对象与校验和都必须一致。
+#[test]
+fn wsp_roundtrip_preserves_trits() {
+    let net = and_net(3);
+    let text = to_wsp(&net);
+    let back = from_wsp(&text).expect("from_wsp");
+    assert_eq!(back, net);
+    assert_eq!(checksum(&back), checksum(&net));
+}
+
+/// 2. 正 scale 不改行为（只改 f32 读数）。
+#[test]
+fn positive_scale_does_not_change_behavior() {
+    let net = and_net(3);
+    let oracle = and_oracle(3);
+    let b0 = Behavior::of(&net, &oracle).expect("behavior");
+    let layer = Layer::with_scales(1, 3, &[1, 1, 1], &[-1], vec![2.5]).expect("layer");
+    let scaled = Net::new(vec![layer]).expect("net");
+    let b1 = Behavior::of(&scaled, &oracle).expect("behavior");
+    assert_eq!(b0, b1, "正 scale 不应改变行为");
+}
+
+/// 3. Patch 应用后 Journal 能逐位回滚（校验和不变）。
+#[test]
+fn patch_journal_rolls_back_bit_exact() {
+    let net = and_net(3);
+    let before = checksum(&net);
+    let mut work = net.clone();
+    let journal = Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 0,
+        col: 0,
+        to: Trit::Neg,
+    }])
+    .apply(&mut work)
+    .expect("apply");
+    assert_ne!(checksum(&work), before, "补丁应改变工件");
+    journal.undo(&mut work);
+    assert_eq!(checksum(&work), before, "回滚应逐位还原");
+}
+
+/// 4. repair 找到的补丁必须让失配归零。
+#[test]
+fn repair_reaches_zero_loss() {
+    let oracle = and_oracle(2);
+    let mut broken = and_net(2);
+    Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 0,
+        col: 0,
+        to: Trit::Neg,
+    }])
+    .apply(&mut broken)
+    .expect("break");
+    assert!(oracle.loss(&broken).expect("loss") > 0, "应先有失配");
+    let opts = RepairOptions {
+        max_edits: 2,
+        ..Default::default()
+    };
+    let found = repair(&broken, &oracle, &opts)
+        .expect("repair")
+        .expect("应找到补丁");
+    assert_eq!(found.after_loss, 0, "修复后应零失配");
+    let mut fixed = broken.clone();
+    found.patch.apply(&mut fixed).expect("apply");
+    assert_eq!(oracle.loss(&fixed).expect("loss"), 0);
+}
+
+/// 5. 领域窗口数 = floor((len - win) / hop) + 1。
+#[test]
+fn domain_window_count_matches_formula() {
+    let xs: Vec<f32> = (0..20).map(|i| (i as f32).sin()).collect();
+    let (win, hop) = (4usize, 3usize);
+    let oracle = domain::windows(&xs, win, hop, 0.2, |_| vec![Trit::Pos]).expect("oracle");
+    let want = (xs.len() - win) / hop + 1;
+    assert_eq!(oracle.inputs().len(), want);
+}
+
+/// 6. 领域死区：`|x| < dead_zone` 判 0。
+#[test]
+fn domain_dead_zone_is_strict() {
+    assert_eq!(domain::tritize(0.09, 0.1), Trit::Zero);
+    assert_eq!(domain::tritize(0.11, 0.1), Trit::Pos);
+    assert_eq!(domain::tritize(-0.11, 0.1), Trit::Neg);
+}
+
+/// 7. SNN 轨迹确定性：同输入跑两次逐字段相同。
+#[test]
+fn snn_trace_is_deterministic() {
+    let n = 4;
+    let mut w = vec![0i8; n * n];
+    for i in 0..n {
+        w[i * n + (i + 1) % n] = 1;
+    }
+    let lif = Lif::new(w, 1).expect("lif");
+    assert_eq!(lif.run(&[2, 0, 0, 0], 20), lif.run(&[2, 0, 0, 0], 20));
+}
+
+/// 8. SNN 输入空间枚举：去重后数量不超过 k^n。
+#[test]
+fn snn_enumerate_dedup_bounded() {
+    let n = 3;
+    let mut w = vec![0i8; n * n];
+    for i in 0..n {
+        w[i * n + (i + 1) % n] = 1;
+    }
+    let lif = Lif::new(w, 1).expect("lif");
+    let out = enumerate_dedup(&lif, &[-1, 0, 1], 5);
+    assert!(out.len() <= 27, "去重后不应超过 3^3: {}", out.len());
+    for i in 0..out.len() {
+        for j in i + 1..out.len() {
+            assert_ne!(out[i].1, out[j].1, "轨迹应已去重");
+        }
+    }
+}
+
+/// 9. 序列级 `max_run`：循环序列的最大连续重复。
+#[test]
+fn behavior_max_run_detects_loop() {
+    let row = |v: i8| {
+        vec![match v {
+            1 => Trit::Pos,
+            -1 => Trit::Neg,
+            _ => Trit::Zero,
+        }]
+    };
+    let looped = Behavior::from_outputs(vec![row(1), row(1), row(1), row(-1)]);
+    assert_eq!(looped.max_run(), 3, "应检出长度 3 的循环");
+    let normal = Behavior::from_outputs(vec![row(1), row(-1), row(1)]);
+    assert_eq!(normal.max_run(), 1);
+}
+
+// ===== 第二批：Edit 六种原语 =====
+
+/// 2×2 小网络：trits `[1,0,0,1]`、bias `[-1,1]`、scale 全 1。
+fn two_by_two() -> Net {
+    Net::new(vec![
+        Layer::new(2, 2, &[1, 0, 0, 1], &[-1, 1]).expect("layer"),
+    ])
+    .expect("net")
+}
+
+/// 隐藏层 2×2 + 输出层 1×2（行置换与行为保持用）。
+fn two_layer() -> Net {
+    let hidden = Layer::new(2, 2, &[1, 0, 1, 1], &[0, 1]).expect("hidden");
+    let out = Layer::new(1, 2, &[1, -1], &[0]).expect("out");
+    Net::new(vec![hidden, out]).expect("net")
+}
+
+/// 10. `SetBias` 只改偏置，且可逐位回滚。
+#[test]
+fn edit_set_bias_changes_bias_and_rolls_back() {
+    let net = two_by_two();
+    let before = checksum(&net);
+    let mut work = net.clone();
+    let journal = Patch::new(vec![Edit::SetBias {
+        layer: 0,
+        row: 1,
+        to: Trit::Pos,
+    }])
+    .apply(&mut work)
+    .expect("apply");
+    let layer = work.layer(0).expect("layer");
+    assert_eq!(layer.bias_trit(1), Some(Trit::Pos));
+    assert_eq!(layer.trit(1, 0), Some(Trit::Zero), "偏置编辑不该动权重");
+    journal.undo(&mut work);
+    assert_eq!(checksum(&work), before, "回滚应逐位还原");
+}
+
+/// 11. `SetScale` 改读数不改行为（scale 是「行为不变」自由度）。
+#[test]
+fn edit_set_scale_changes_readout_only() {
+    let net = and_net(2);
+    let oracle = and_oracle(2);
+    let before = Behavior::of(&net, &oracle).expect("behavior");
+    let mut work = net.clone();
+    let journal = Patch::new(vec![Edit::SetScale {
+        layer: 0,
+        row: 0,
+        to: 3.0,
+    }])
+    .apply(&mut work)
+    .expect("apply");
+    assert_eq!(work.layer(0).expect("layer").scale(0), Some(3.0));
+    let after = Behavior::of(&work, &oracle).expect("behavior");
+    assert_eq!(before, after, "scale 不该改变行为");
+    journal.undo(&mut work);
+    assert_eq!(work.layer(0).expect("layer").scale(0), Some(1.0));
+}
+
+/// 12. `SwapRows` / `NegateRow` 都**不幂等**，Journal 必须逆序才能还原。
+#[test]
+fn journal_undoes_non_idempotent_edits_in_reverse() {
+    let net = two_by_two();
+    let before = checksum(&net);
+    let mut work = net.clone();
+    let journal = Patch::new(vec![
+        Edit::SwapRows {
+            layer: 0,
+            a: 0,
+            b: 1,
+        },
+        Edit::NegateRow { layer: 0, row: 0 },
+    ])
+    .apply(&mut work)
+    .expect("apply");
+    assert_eq!(
+        work.layer(0).expect("layer").trits(),
+        &[Trit::Zero, Trit::Neg, Trit::Pos, Trit::Zero],
+        "先换行再取反的净效果"
+    );
+    journal.undo(&mut work);
+    assert_eq!(checksum(&work), before, "Journal 必须逆序撤销");
+}
+
+/// 13. `SetTile` 写入矩形块并可回滚；块外保持不动。
+#[test]
+fn edit_set_tile_writes_rect_and_rolls_back() {
+    let net = two_by_two();
+    let before = checksum(&net);
+    let mut work = net.clone();
+    let journal = Patch::new(vec![Edit::SetTile {
+        layer: 0,
+        row_start: 0,
+        rows: 1,
+        col_start: 0,
+        cols: 2,
+        values: vec![Trit::Neg, Trit::Neg],
+    }])
+    .apply(&mut work)
+    .expect("apply");
+    let layer = work.layer(0).expect("layer");
+    assert_eq!(layer.trit(0, 0), Some(Trit::Neg));
+    assert_eq!(layer.trit(0, 1), Some(Trit::Neg));
+    assert_eq!(layer.trit(1, 0), Some(Trit::Zero), "块外不该被碰");
+    assert_eq!(layer.trit(1, 1), Some(Trit::Pos), "块外不该被碰");
+    journal.undo(&mut work);
+    assert_eq!(checksum(&work), before);
+}
+
+/// 14. `FillTile` 用同一 trit 填满块并可回滚。
+#[test]
+fn edit_fill_tile_rolls_back() {
+    let net = two_by_two();
+    let before = checksum(&net);
+    let mut work = net.clone();
+    let journal = Patch::new(vec![Edit::FillTile {
+        layer: 0,
+        row_start: 0,
+        rows: 2,
+        col_start: 0,
+        cols: 1,
+        to: Trit::Zero,
+    }])
+    .apply(&mut work)
+    .expect("apply");
+    assert_eq!(
+        work.layer(0).expect("layer").trits(),
+        &[Trit::Zero, Trit::Zero, Trit::Zero, Trit::Pos]
+    );
+    journal.undo(&mut work);
+    assert_eq!(checksum(&work), before);
+}
+
+/// 15. 逐点与行级编辑交替出现时，逆序撤销仍然精确。
+#[test]
+fn journal_mixed_edits_roll_back_exactly() {
+    let net = two_by_two();
+    let before = checksum(&net);
+    let mut work = net.clone();
+    let journal = Patch::new(vec![
+        Edit::SetTrit {
+            layer: 0,
+            row: 1,
+            col: 1,
+            to: Trit::Pos,
+        },
+        Edit::NegateRow { layer: 0, row: 1 },
+        Edit::SetBias {
+            layer: 0,
+            row: 0,
+            to: Trit::Zero,
+        },
+        Edit::SwapRows {
+            layer: 0,
+            a: 0,
+            b: 1,
+        },
+    ])
+    .apply(&mut work)
+    .expect("apply");
+    assert_ne!(checksum(&work), before);
+    journal.undo(&mut work);
+    assert_eq!(checksum(&work), before, "混合编辑也必须逐位还原");
+}
+
+/// 16. `apply` 是事务：任何一条非法，整批都不生效。
+#[test]
+fn patch_apply_is_transactional() {
+    let net = two_by_two();
+    let before = checksum(&net);
+    let mut work = net.clone();
+    let patch = Patch::new(vec![
+        Edit::SetTrit {
+            layer: 0,
+            row: 0,
+            col: 0,
+            to: Trit::Neg,
+        },
+        Edit::SetTrit {
+            layer: 9,
+            row: 0,
+            col: 0,
+            to: Trit::Pos,
+        },
+    ]);
+    assert!(patch.validate(&work).is_err());
+    assert!(patch.apply(&mut work).is_err());
+    assert_eq!(checksum(&work), before, "校验失败不得留下部分修改");
+}
+
+/// 17. `cost` 按原语分类计数，`touched` 按形状折算。
+#[test]
+fn patch_cost_classifies_each_primitive() {
+    let net = two_by_two();
+    let patch = Patch::new(vec![
+        Edit::SetTrit {
+            layer: 0,
+            row: 0,
+            col: 0,
+            to: Trit::Zero,
+        },
+        Edit::SetBias {
+            layer: 0,
+            row: 0,
+            to: Trit::Zero,
+        },
+        Edit::SetScale {
+            layer: 0,
+            row: 0,
+            to: 2.0,
+        },
+        Edit::SwapRows {
+            layer: 0,
+            a: 0,
+            b: 1,
+        },
+        Edit::NegateRow { layer: 0, row: 0 },
+        Edit::FillTile {
+            layer: 0,
+            row_start: 0,
+            rows: 1,
+            col_start: 0,
+            cols: 2,
+            to: Trit::Zero,
+        },
+    ]);
+    let cost = patch.cost(&net);
+    assert_eq!(cost.edits, 6);
+    assert_eq!(cost.trits, 1);
+    assert_eq!(cost.biases, 1);
+    assert_eq!(cost.scales, 1);
+    assert_eq!(cost.row_ops, 2);
+    assert_eq!(cost.tile_ops, 1);
+    // 逐点 1+1，scale 不计，SwapRows 2*cols+2=6，NegateRow cols+1=3，1×2 tile=2
+    assert_eq!(cost.touched, 1 + 1 + 6 + 3 + 2);
+}
+
+/// 18. `Patch::diff` 覆盖 trit/bias/scale 三类差异，且应用后等于目标。
+#[test]
+fn patch_diff_reconstructs_target() {
+    let from = two_by_two();
+    let mut target = from.clone();
+    Patch::new(vec![
+        Edit::SetTrit {
+            layer: 0,
+            row: 0,
+            col: 1,
+            to: Trit::Pos,
+        },
+        Edit::SetBias {
+            layer: 0,
+            row: 1,
+            to: Trit::Neg,
+        },
+        Edit::SetScale {
+            layer: 0,
+            row: 0,
+            to: 0.5,
+        },
+    ])
+    .apply(&mut target)
+    .expect("apply");
+    let diff = Patch::diff(&from, &target).expect("diff");
+    assert_eq!(diff.len(), 3, "三处差异应被完整捕获");
+    let mut rebuilt = from.clone();
+    diff.apply(&mut rebuilt).expect("apply diff");
+    assert_eq!(rebuilt, target);
+    assert_eq!(checksum(&rebuilt), checksum(&target));
+}
+
+/// 19. 空补丁是无操作，且不产生回滚项。
+#[test]
+fn empty_patch_is_noop() {
+    let net = two_by_two();
+    let before = checksum(&net);
+    let mut work = net.clone();
+    let journal = Patch::new(Vec::new()).apply(&mut work).expect("apply");
+    assert_eq!(checksum(&work), before);
+    journal.undo(&mut work);
+    assert_eq!(checksum(&work), before);
+}
+
+// ===== 第三批：线格式 =====
+
+/// 20. 三种二进制格式（wsp2/wsp3/wsp4）都必须往返成同一权重对象。
+#[test]
+fn all_binary_wire_formats_roundtrip() {
+    let net = two_layer();
+    let bytes2 = to_wsp2(&net).expect("to_wsp2");
+    assert_eq!(from_wsp2(&bytes2).expect("from_wsp2"), net, "wsp2 往返");
+    let bytes3 = to_wsp3(&net).expect("to_wsp3");
+    assert_eq!(from_wsp3(&bytes3).expect("from_wsp3"), net, "wsp3 往返");
+    let bytes4 = to_wsp4(&net).expect("to_wsp4");
+    assert_eq!(from_wsp4(&bytes4).expect("from_wsp4"), net, "wsp4 往返");
+}
+
+/// 21. 校验和对单个 trit 的变化敏感（漂移检测的底座）。
+#[test]
+fn checksum_sensitive_to_single_trit() {
+    let base = two_by_two();
+    let mut drifted = base.clone();
+    Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 1,
+        col: 1,
+        to: Trit::Zero,
+    }])
+    .apply(&mut drifted)
+    .expect("apply");
+    assert_ne!(checksum(&base), checksum(&drifted));
+    assert_eq!(checksum(&base), checksum(&base.clone()));
+}
+
+// ===== 第四批：Oracle 语义 =====
+
+/// 22. 二进制域大小 `2^n`，最后一个变量变化最快（字典序）。
+#[test]
+fn boolean_domain_last_variable_changes_fastest() {
+    let oracle = Oracle::boolean(3, |bits| bits[2]).expect("oracle");
+    assert_eq!(oracle.inputs().len(), 8);
+    assert_eq!(oracle.inputs()[0], vec![Trit::Neg, Trit::Neg, Trit::Neg]);
+    assert_eq!(oracle.inputs()[1], vec![Trit::Neg, Trit::Neg, Trit::Pos]);
+    assert_eq!(oracle.inputs()[2], vec![Trit::Neg, Trit::Pos, Trit::Neg]);
+    assert_eq!(oracle.inputs()[4], vec![Trit::Pos, Trit::Neg, Trit::Neg]);
+}
+
+/// 23. 三值域大小 `3^n`，最后一个变量变化最快。
+#[test]
+fn ternary_domain_size_and_order() {
+    let oracle = Oracle::ternary(2, |row| row[1]).expect("oracle");
+    assert_eq!(oracle.inputs().len(), 9);
+    assert_eq!(oracle.inputs()[0], vec![Trit::Neg, Trit::Neg]);
+    assert_eq!(oracle.inputs()[1], vec![Trit::Neg, Trit::Zero]);
+    assert_eq!(oracle.inputs()[2], vec![Trit::Neg, Trit::Pos]);
+    assert_eq!(oracle.inputs()[3], vec![Trit::Zero, Trit::Neg]);
+}
+
+/// 24. 空域与超限域必须报错，不静默截断。
+#[test]
+fn oracle_domain_limits_enforced() {
+    assert!(Oracle::boolean(0, |_| true).is_err(), "0 变量应报错");
+    assert!(Oracle::ternary(0, |_| Trit::Pos).is_err(), "0 变量应报错");
+    assert!(Oracle::boolean(21, |_| true).is_err(), "超过 20 变量应报错");
+    assert!(
+        Oracle::ternary(11, |_| Trit::Pos).is_err(),
+        "超过 10 变量应报错"
+    );
+}
+
+/// 25. `loss` / `accuracy` / `exact` / `mismatches` 四个读数必须互相自洽。
+#[test]
+fn loss_accuracy_exact_agree() {
+    let oracle = and_oracle(2); // 4 个样本
+    let net = and_net(2);
+    assert_eq!(oracle.loss(&net).expect("loss"), 0);
+    assert!(oracle.exact(&net).expect("exact"));
+    assert_eq!(oracle.accuracy(&net).expect("accuracy"), 1.0);
+    assert!(oracle.mismatches(&net).expect("mismatches").is_empty());
+
+    let mut broken = net.clone();
+    Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 0,
+        col: 0,
+        to: Trit::Neg,
+    }])
+    .apply(&mut broken)
+    .expect("break");
+    let loss = oracle.loss(&broken).expect("loss");
+    assert_eq!(loss, 2, "AND(2) 改一个权重应错 2 个样本");
+    assert!(!oracle.exact(&broken).expect("exact"));
+    assert_eq!(oracle.mismatches(&broken).expect("mismatches").len(), 2);
+    assert_eq!(oracle.accuracy(&broken).expect("accuracy"), 0.5);
+}
+
+/// 26. `sampled_behavior` 同 seed 同结果，且「期望输出 = 自身行为」。
+#[test]
+fn sampled_behavior_deterministic_and_self_consistent() {
+    let net = and_net(3);
+    let a = Oracle::sampled_behavior(&net, 3, 16, 7).expect("a");
+    let b = Oracle::sampled_behavior(&net, 3, 16, 7).expect("b");
+    assert_eq!(a, b, "同 seed 必须逐样本相同");
+    assert_eq!(a.loss(&net).expect("loss"), 0, "期望输出就是自身行为");
+    assert!(!a.is_empty());
+}
+
+/// 27. 行为指纹对任何输出变化敏感，对相同输出稳定。
+#[test]
+fn behavior_signature_tracks_outputs() {
+    let a = Behavior::from_outputs(vec![vec![Trit::Pos], vec![Trit::Neg]]);
+    let b = Behavior::from_outputs(vec![vec![Trit::Pos], vec![Trit::Pos]]);
+    let same = Behavior::from_outputs(vec![vec![Trit::Pos], vec![Trit::Neg]]);
+    assert_ne!(a.signature(), b.signature());
+    assert_eq!(a.signature(), same.signature());
+}
+
+/// 28. `max_run` 对「长度不同的行」不算重复。
+#[test]
+fn max_run_ignores_different_row_lengths() {
+    let b = Behavior::from_outputs(vec![
+        vec![Trit::Pos],
+        vec![Trit::Pos, Trit::Neg],
+        vec![Trit::Pos],
+    ]);
+    assert_eq!(b.max_run(), 1, "行长度不同就不是同一条输出");
+    let single = Behavior::from_outputs(vec![vec![Trit::Pos]]);
+    assert_eq!(single.max_run(), 1);
+}
+
+// ===== 第五批：Net 的形状与对称性 =====
+
+/// 29. 前向与读出维度必须与 `arch` 一致。
+#[test]
+fn forward_and_readout_dimensions_match_arch() {
+    let net = two_layer();
+    assert_eq!(net.input_dim(), 2);
+    assert_eq!(net.output_dim(), 1);
+    assert_eq!(net.depth(), 2);
+    assert_eq!(net.arch(), vec![2, 2, 1], "arch = 输入维度 + 各层行数");
+    let out = net.forward(&[Trit::Pos, Trit::Neg]).expect("forward");
+    assert_eq!(out.len(), net.output_dim());
+    let readout = net.readout(&[0.5, -0.5]).expect("readout");
+    assert_eq!(readout.len(), net.output_dim());
+}
+
+/// 30. 隐藏单元重命名（行置换）不改变任何输入上的行为。
+#[test]
+fn permute_hidden_rows_preserves_behavior() {
+    let net = two_layer();
+    let permuted = net.permute_rows(0, &[1, 0]).expect("permute");
+    assert_ne!(permuted, net, "置换应改变权重顺序");
+    for a in Trit::ALL {
+        for b in Trit::ALL {
+            let input = [a, b];
+            assert_eq!(
+                net.forward(&input).expect("forward"),
+                permuted.forward(&input).expect("forward"),
+                "隐藏单元重命名不该改变行为：{input:?}"
+            );
+        }
+    }
+}
+
+/// 31. 输出层没有重命名对称性，必须拒绝。
+#[test]
+fn permute_output_layer_is_rejected() {
+    let net = two_layer();
+    assert!(net.permute_rows(1, &[0]).is_err());
+    assert!(net.permute_rows(9, &[0]).is_err(), "越界层也要拒绝");
+}
+
+/// 32. `state_hash` 稳定且对单点改动敏感（beam 搜索去重依赖它）。
+#[test]
+fn state_hash_stable_and_sensitive() {
+    let base = two_layer();
+    assert_eq!(base.state_hash(), base.clone().state_hash());
+    let mut changed = base.clone();
+    Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 0,
+        col: 0,
+        to: Trit::Zero,
+    }])
+    .apply(&mut changed)
+    .expect("apply");
+    assert_ne!(base.state_hash(), changed.state_hash());
+}
+
+// ===== 第六批：领域适配层 =====
+
+/// 33. `waveform` 就是逐点 `tritize`（两者不能漂移）。
+#[test]
+fn waveform_matches_pointwise_tritize() {
+    let xs = [0.5f32, -0.05, -0.9, 0.0];
+    let waveform = domain::waveform(&xs, 0.1);
+    let expected: Vec<Trit> = xs.iter().map(|&x| domain::tritize(x, 0.1)).collect();
+    assert_eq!(waveform, expected);
+}
+
+/// 34. `hop == win` 时帧不重叠，数量 = `len / win`。
+#[test]
+fn windows_hop_equal_win_is_disjoint() {
+    let xs: Vec<f32> = (0..9).map(|i| i as f32 * 0.1).collect();
+    let oracle = domain::windows(&xs, 3, 3, 0.05, |_| vec![Trit::Pos]).expect("oracle");
+    assert_eq!(oracle.inputs().len(), 3);
+    assert_eq!(
+        oracle.inputs()[0],
+        vec![Trit::Zero, Trit::Pos, Trit::Pos],
+        "首帧是三值化后的 xs[0..3]"
+    );
+}
+
+/// 35. 窗口比输入还长 → 空 oracle，必须报错而不是静默返回空。
+#[test]
+fn windows_too_short_input_is_rejected() {
+    let xs = [0.1f32, 0.2];
+    assert!(domain::windows(&xs, 4, 1, 0.05, |_| vec![Trit::Pos]).is_err());
+}
+
+// ===== 第七批：SNN =====
+
+/// 36. 去重表里的每条轨迹必须等于直接跑出来的轨迹。
+#[test]
+fn enumerate_dedup_traces_match_direct_run() {
+    let n = 3;
+    let mut w = vec![0i8; n * n];
+    for i in 0..n {
+        w[i * n + (i + 1) % n] = 1;
+    }
+    let lif = Lif::new(w, 1).expect("lif");
+    let traces = enumerate_dedup(&lif, &[-1, 0, 1], 4);
+    assert!(!traces.is_empty());
+    for (input, trace) in &traces {
+        assert_eq!(*trace, lif.run(input, 4), "去重表轨迹必须可复现");
+    }
+}
+
+/// 37. 每神经元只有一种输入时，去重后只剩一条轨迹。
+#[test]
+fn enumerate_dedup_single_input_per_neuron() {
+    let lif = Lif::new(vec![1i8, 0, 0, 1], 1).expect("lif");
+    let traces = enumerate_dedup(&lif, &[1], 3);
+    assert_eq!(traces.len(), 1, "k=1 时只有一种输入组合");
+    assert_eq!(traces[0].0, vec![1, 1]);
+}
+
+// ===== 第八批：repair 的边界 =====
+
+/// 38. 已正确的网络 → 返回空补丁，且 `before_loss == 0`。
+#[test]
+fn repair_already_correct_returns_empty_patch() {
+    let net = and_net(2);
+    let oracle = and_oracle(2);
+    let found = repair(&net, &oracle, &RepairOptions::default())
+        .expect("repair")
+        .expect("应返回空补丁而非 None");
+    assert!(found.patch.is_empty());
+    assert_eq!(found.before_loss, 0);
+    assert_eq!(found.after_loss, 0);
+    assert_eq!(found.evaluated, 0);
+}
+
+/// 39. 预算为 0 且确有失配 → 必须返回 `None`，不得假装成功。
+#[test]
+fn repair_zero_budget_on_broken_net_returns_none() {
+    let mut broken = and_net(2);
+    Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 0,
+        col: 0,
+        to: Trit::Neg,
+    }])
+    .apply(&mut broken)
+    .expect("break");
+    let oracle = and_oracle(2);
+    let options = RepairOptions {
+        max_edits: 0,
+        ..Default::default()
+    };
+    assert!(
+        repair(&broken, &oracle, &options)
+            .expect("repair")
+            .is_none()
+    );
+}
+
+/// 40. 结果补丁不得超过 `max_edits`，且修复后失配必须归零。
+#[test]
+fn repair_respects_max_edits_and_verifies() {
+    let mut broken = and_net(2);
+    Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 0,
+        col: 0,
+        to: Trit::Neg,
+    }])
+    .apply(&mut broken)
+    .expect("break");
+    let oracle = and_oracle(2);
+    let options = RepairOptions {
+        max_edits: 1,
+        ..Default::default()
+    };
+    let found = repair(&broken, &oracle, &options)
+        .expect("repair")
+        .expect("半径 1 应能修好");
+    assert!(found.patch.len() <= options.max_edits);
+    assert_eq!(found.after_loss, 0);
+    let mut fixed = broken.clone();
+    found.patch.apply(&mut fixed).expect("apply");
+    assert!(oracle.exact(&fixed).expect("exact"));
+}
