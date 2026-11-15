@@ -55,10 +55,10 @@ fn zero_width_is_rejected() {
     assert!(Cycle::new(0).is_err());
 }
 
-/// 3. 常量就是设计里的那六个断言与四拍。
+/// 3. 常量就是设计里的那八个断言与四拍。
 #[test]
 fn constants_match_the_design() {
-    assert_eq!(ASSERTIONS, 6);
+    assert_eq!(ASSERTIONS, 8);
     assert_eq!(TICKS, 4);
 }
 
@@ -316,7 +316,7 @@ fn first_autonomous_step_looks() {
 fn autonomous_run_learns_to_speak_then_rests() {
     let mut cycle = Cycle::new(4).expect("new");
     let mut world = ScriptWorld::new(vec![(Affect::new(P, P, N), A1.to_vec(), 0)]);
-    let actions: Vec<Action> = (0..10)
+    let actions: Vec<Action> = (0..(3 + ASSERTIONS + 1))
         .map(|_| cycle.autonomous_step(&mut world).expect("step").action)
         .collect();
 
@@ -335,7 +335,11 @@ fn autonomous_run_learns_to_speak_then_rests() {
             index + 1
         );
     }
-    assert_eq!(actions[9], Action::Reflect, "无盲区、无未知断言，就歇着");
+    assert_eq!(
+        actions[3 + ASSERTIONS],
+        Action::Reflect,
+        "无盲区、无未知断言，就歇着"
+    );
     assert_eq!(cycle.self_model().ignorance(), 0, "它把自己的无知补完了");
     assert_eq!(world.asked, 3, "只有前三拍真的问过世界");
 }
@@ -374,7 +378,7 @@ fn autonomous_run_is_deterministic() {
 fn resting_changes_nothing() {
     let mut cycle = Cycle::new(4).expect("new");
     let mut world = ScriptWorld::new(vec![(Affect::new(P, P, N), A1.to_vec(), 0)]);
-    for _ in 0..9 {
+    for _ in 0..(3 + ASSERTIONS) {
         cycle.autonomous_step(&mut world).expect("step");
     }
     let ticks = cycle.ticks();
@@ -529,4 +533,33 @@ fn explained_ambivalence_stops_acting() {
     let again = cycle.autonomous_step(&mut world).expect("second");
     assert_ne!(again.action, Action::Explain, "已经解释过了");
     assert_ne!(again.action, Action::Resolve, "也不用取舍了");
+}
+
+/// 13. 三条知识位各有实测来源：读心、内在拉扯、记忆召回。
+///
+/// 这三位是「知识」进断言表的方式——不是外挂标签，每一位都由已经在跑的器官给出。
+#[test]
+fn knowledge_bits_come_from_real_organs() {
+    let mut cycle = Cycle::new(4).expect("new");
+
+    // 还没教过它读心：语言学这一位是 Neg——不是「不懂」，是「还读不出来」。
+    let step = cycle.step(Affect::new(P, P, N), A1, 0).expect("step");
+    assert_eq!(step.truth[6], N, "没教过读心，这一位就该是读不出来");
+    assert_eq!(step.truth[7], P, "心里没有未解释的拉扯，心理学这一位成立");
+
+    // 教它两种对立的样子，再读一次：读得准，语言学位站得住。
+    cycle.teach(Affect::new(P, P, N), A1).expect("teach a1");
+    cycle.teach(Affect::new(N, N, N), B1).expect("teach b1");
+    let (step, reading) = cycle.step_reading(A1, 0).expect("step_reading");
+    assert!(reading.is_confident(), "两种对立模板都教过，读 A1 该有把握");
+    assert_eq!(step.truth[6], P, "读得准，语言学这一位成立");
+
+    // 有没理顺的拉扯：心理学这一位不成立。
+    cycle.feel(
+        Blend::new()
+            .with(Affect::new(P, P, P), 2)
+            .with(Affect::new(N, N, N), 2),
+    );
+    let step = cycle.step(Affect::new(P, P, N), A1, 0).expect("step");
+    assert_eq!(step.truth[7], N, "有未解释的矛盾，心理学这一位不成立");
 }

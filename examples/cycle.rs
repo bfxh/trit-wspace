@@ -94,7 +94,10 @@ fn main() {
     ];
     let step = cycle.step(Affect::new(N, P, P), A1, 0).expect("step");
     show(&step);
-    println!("  （第 5 位没声称，所以覆盖 80% 而不是 100%）");
+    println!(
+        "  （有四条没声称，所以覆盖 {:.0}% 而不是 100%）",
+        step.coverage * 100.0
+    );
 
     println!("\n=== 4. 照实测改正，然后反悔 ===");
     println!(
@@ -108,7 +111,11 @@ fn main() {
     cycle.revert(correction);
     let reverted = cycle.step(Affect::new(N, P, P), A1, 0).expect("step");
     show(&reverted);
-    println!("  撤销修正后回到「说错 1、覆盖 80%」");
+    println!(
+        "  撤销修正后回到「说错 {}、覆盖 {:.0}%」",
+        reverted.mismatch,
+        reverted.coverage * 100.0
+    );
 
     println!("\n=== 5. 撤销全部声称 ===");
     for journal in claims.into_iter().rev() {
@@ -118,7 +125,6 @@ fn main() {
     show(&silent);
 
     // 可复跑断言
-    assert_eq!(ASSERTIONS, 5);
     assert!(first.truth[4] == Trit::Neg, "样本不足时标签站不住");
     assert!(last.truth[4] == Trit::Pos, "攒够后标签站得住");
     assert!(last.label_quality.is_sound());
@@ -144,7 +150,12 @@ fn main() {
     assert!(step.mismatch == 1, "声称里有一条与实测相反");
     assert!(after.mismatch == 0 && after.coverage == 1.0, "改正后全覆盖");
     assert!(after.correction.is_empty(), "改正后不该再需要编辑");
-    assert!(reverted.mismatch == 1 && (reverted.coverage - 0.8).abs() < 1e-9);
+    // 撤销修正 = 回到 commit 之前那一拍：覆盖率该与它一致。
+    assert!(
+        reverted.mismatch == 1 && (reverted.coverage - step.coverage).abs() < 1e-9,
+        "撤销修正后覆盖率该回到 {:.0}%",
+        step.coverage * 100.0
+    );
     assert_eq!(silent.claims, vec![Trit::Zero; ASSERTIONS]);
     assert!(steps.iter().any(|step| step.spike_total() > 0), "应有放电");
     println!("\n→ 十二条断言成立");

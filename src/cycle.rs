@@ -90,8 +90,17 @@ use crate::snn::{Lif, SpikeTrace};
 use crate::taxonomy::{self, LabelQuality};
 use crate::trit::Trit;
 
-/// 实测断言表的位数：三位感受 + 一位记忆 + 一位标签 + 一位「我的行为有效吗」。
-pub const ASSERTIONS: usize = 6;
+/// 实测断言表的位数：三位感受 + 一位记忆 + 一位标签 + 一位「我的行为有效吗」
+/// + 两位自我知识（语言学 / 心理学）。
+///
+/// 知识位不是外挂的标签：每一位都由**已经在跑的器官**给出实测——
+/// 语言学看读心读得准不准（`Reader`），心理学看还有没有没被理解的拉扯（`Blend`）。
+///
+/// 为什么没有「神经学」这一位：试过用「记忆召回是否精确」当实测，结果它在 Hopfield
+/// 容量接近上限时会来回翻——同一段语义里 truth 抖动，一阶预测就永远学不到东西。
+/// 抖的读数不该进断言表，宁可少一位。世界那三门（历史 / 政治 / 社会）同理：
+/// 内核现在没有它们的实测来源，硬加上去只会变成编出来的「我知道」。
+pub const ASSERTIONS: usize = 8;
 
 /// 脉冲模拟的 tick 数。
 pub const TICKS: usize = 4;
@@ -622,6 +631,24 @@ impl Cycle {
             // 第六位：我的行为有效吗——由自我监视决定。
             // 窗口没满时 `self_check` 恒为空，于是这一位是 `Pos`（暂时没发现问题）。
             if self.self_check().is_empty() {
+                Trit::Pos
+            } else {
+                Trit::Neg
+            },
+            // 第七位：语言学——我能不能把看到的样子读回成感受。
+            // 还没教过它读、或者读得含糊（margin < 2），这一位就是 Neg：
+            // 不是「不懂」，是「还读不出来」。
+            if self
+                .last_reading
+                .is_some_and(|reading| reading.is_confident())
+            {
+                Trit::Pos
+            } else {
+                Trit::Neg
+            },
+            // 第八位：心理学——心里有没有还没被理解的拉扯。
+            // 已解释的矛盾不算：理解不等于消除，但足以让它不再「堵着」。
+            if self.blend.unexplained() == 0.0 {
                 Trit::Pos
             } else {
                 Trit::Neg
