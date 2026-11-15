@@ -249,6 +249,55 @@ fn main() {
         &selected,
     );
     split_robustness(items);
+    binary_classification(items);
+}
+
+/// 二分类对照：把任务从三档换成二分类（用 `label` 字段），同一流程跑上界。
+fn binary_classification(items: &[Value]) {
+    let mut groups: [Vec<&Value>; 2] = [Vec::new(), Vec::new()];
+    for item in items {
+        let positive = item["label"].as_str() == Some("positive");
+        groups[if positive { 1 } else { 0 }].push(item);
+    }
+    let take = groups[0].len().min(groups[1].len());
+    let selected: Vec<(usize, &Value)> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(tier, list)| list.iter().take(take).map(move |item| (tier, *item)))
+        .collect();
+    let cols = floats(selected[0].1, "a").len();
+    let features: Vec<Vec<f32>> = selected
+        .iter()
+        .map(|(_, item)| {
+            let a = floats(item, "a");
+            let b = floats(item, "b");
+            trit_row(&a.iter().zip(&b).map(|(x, y)| x - y).collect::<Vec<f32>>())
+                .iter()
+                .map(|trit| f32::from(trit.to_i8()))
+                .collect()
+        })
+        .collect();
+    let expected: Vec<Vec<Trit>> = selected
+        .iter()
+        .map(|(tier, _)| vec![if *tier == 1 { Trit::Pos } else { Trit::Neg }])
+        .collect();
+    let bias = vec![0.0f32; 1];
+    let allowed: Vec<usize> = (0..cols).collect();
+    let mut weights = train_rows(&features, &expected, 1, cols, 20);
+    for _ in 1..5 {
+        weights = train_rows_from(&weights, &features, &expected, 1, cols, 20);
+    }
+    let (initial, final_, steps) =
+        greedy(&mut weights, &bias, 1, cols, &features, &expected, &allowed);
+    let trits: Vec<i8> = weights.iter().map(|&value| value as i8).collect();
+    let loss = library_loss(&trits, &bias, 1, cols, &features, &expected);
+    println!("\n=== 二分类对照（1 位，同一流程）===");
+    println!(
+        "正/负各 {take} 对，共 {}：初始 {initial}/{}，编辑后 {final_}/{}（{steps} 步），库 loss {loss:.4}",
+        features.len(),
+        features.len(),
+        features.len()
+    );
 }
 
 /// 切分稳健性：同一份数据用「固定阈值」与「分位数 33/66」两种切法，
