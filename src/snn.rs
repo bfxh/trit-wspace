@@ -96,6 +96,58 @@ pub fn exhaustive_traces(lif: &Lif, inputs: &[Vec<i32>], ticks: usize) -> Vec<Sp
     inputs.iter().map(|x| lif.run(x, ticks)).collect()
 }
 
+/// 轨迹键：(净脉冲, 首次发放)。
+type TraceKey = (Vec<i32>, Vec<Option<usize>>);
+
+/// 输入空间自动枚举 + 轨迹去重。
+///
+/// `inputs_per_neuron` 是每个神经元允许的输入集合，枚举 `k^n` 种组合（混合进制）；
+/// 同一条脉冲轨迹只保留**字典序最小**的代表输入。返回值按代表输入排序，
+/// 可直接当作「行为指纹 → 最小刺激」的索引。
+#[must_use]
+pub fn enumerate_dedup(
+    lif: &Lif,
+    inputs_per_neuron: &[i32],
+    ticks: usize,
+) -> Vec<(Vec<i32>, SpikeTrace)> {
+    let k = inputs_per_neuron.len();
+    if k == 0 || lif.n == 0 {
+        return Vec::new();
+    }
+    // 防爆内存：k^n 超过 1M 就拒绝（与 domain 穷举的上限同量级）
+    let total = k.checked_pow(u32::try_from(lif.n).unwrap_or(u32::MAX));
+    let Some(total) = total.filter(|v| *v <= 1_000_000) else {
+        return Vec::new();
+    };
+
+    // key = (净脉冲, 首次发放)；value = (代表输入, 轨迹)
+    let mut seen: std::collections::BTreeMap<TraceKey, (Vec<i32>, SpikeTrace)> =
+        std::collections::BTreeMap::new();
+    for code in 0..total {
+        let mut input = vec![0i32; lif.n];
+        let mut rest = code;
+        for slot in &mut input {
+            *slot = inputs_per_neuron[rest % k];
+            rest /= k;
+        }
+        let trace = lif.run(&input, ticks);
+        let key = (trace.spikes.clone(), trace.first_spike.clone());
+        // 同轨迹：保留字典序更小的输入（BTreeMap 的 key 顺序 + or_insert 保持首次写入）
+        match seen.get_mut(&key) {
+            Some((rep, _)) => {
+                if input < *rep {
+                    *rep = input;
+                }
+            }
+            None => {
+                seen.insert(key, (input, trace));
+            }
+        }
+    }
+    let mut out: Vec<(Vec<i32>, SpikeTrace)> = seen.into_values().collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +212,32 @@ mod tests {
         let a = lif.run(&[2, 0, 0, 0], 20);
         let b = lif.run(&[2, 0, 0, 0], 20);
         assert_eq!(a, b);
+    }
+
+    /// 输入空间枚举 + 轨迹去重：总数 ≤ k^n，轨迹两两不同，代表输入有序。
+    #[test]
+    fn enumerate_dedup_covers_input_space() {
+        let lif = ring();
+        let per = [-1, 0, 1];
+        let out = enumerate_dedup(&lif, &per, 5);
+        assert!(out.len() <= 81, "去重后不应超过 3^4 = 81: {}", out.len());
+        for i in 0..out.len() {
+            for j in i + 1..out.len() {
+                assert_ne!(out[i].1, out[j].1, "轨迹应已去重");
+            }
+        }
+        assert!(
+            out.windows(2).all(|w| w[0].0 <= w[1].0),
+            "代表输入应按字典序"
+        );
+    }
+
+    /// 去重确实生效：退化输入集合（k = 1）只剩一个代表。
+    #[test]
+    fn enumerate_dedup_merges_k1() {
+        let lif = Lif::new(vec![0, 0, 0, 0], 1).expect("lif");
+        let out = enumerate_dedup(&lif, &[0], 10);
+        assert_eq!(out.len(), 1, "k=1 时只有一种输入");
+        assert_eq!(out[0].0, vec![0, 0]);
     }
 }
