@@ -151,11 +151,12 @@ fn main() {
         &features,
         &binary_expected,
     ));
-    // 整行重算：感知机训练（三种训练强度）
+    // 整行重算：感知机训练（训练强度 + bias 对照）
     for (name, epochs, rounds) in [
         ("binary/trained20", 20usize, 1usize),
         ("binary/trained200", 200, 1),
         ("binary/trained20x5", 20, 5),
+        ("binary/trained20x20", 20, 20),
     ] {
         runs.push(run_trained(
             name,
@@ -167,6 +168,18 @@ fn main() {
             rounds,
         ));
     }
+    // bias 也参与训练（迭代 5 轮）
+    let (bias_weights, bias_values) =
+        train_iterated_bias(&features, &binary_expected, 2, cols, 5, 20);
+    runs.push(run_weights(
+        "binary/trained20x5+bias",
+        bias_weights,
+        bias_values,
+        2,
+        cols,
+        &features,
+        &binary_expected,
+    ));
 
     println!("\n=== 对照（评估预算统一为 {BUDGET}）===");
     println!(
@@ -209,8 +222,16 @@ fn split_robustness(items: &[Value]) {
     println!("\n=== 切分稳健性（同一数据、两种切法，每档仍取 {PER_TIER} 对）===");
     println!("分位点：33% = {q33:.2}，66% = {q66:.2}");
     println!(
-        "{:<14} {:>12} {:>10} {:>10} {:>10} {:>10} {:>8}",
-        "切分", "低/中/高", "类质心初始", "类质心后", "训练初始", "训练后", "库 loss"
+        "{:<14} {:>12} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>8}",
+        "切分",
+        "低/中/高",
+        "类质心初始",
+        "类质心后",
+        "训练初始",
+        "训练后",
+        "迭代初始",
+        "迭代后",
+        "库 loss"
     );
     for (label, low, high) in [
         ("固定 1.5/3.5", 1.5_f64, 3.5_f64),
@@ -256,16 +277,22 @@ fn split_robustness(items: &[Value]) {
         let mut trained = train_rows(&features, &expected, 2, cols, 20);
         let (trained_initial, trained_final, _) =
             greedy(&mut trained, &bias, 2, cols, &features, &expected, &allowed);
-        let trits: Vec<i8> = trained.iter().map(|&value| value as i8).collect();
-        let loss = library_loss(&trits, &bias, 2, cols, &features, &expected);
+        let (mut iter, iter_bias) = train_iterated_bias(&features, &expected, 2, cols, 5, 20);
+        let (iter_initial, iter_final, _) = greedy(
+            &mut iter, &iter_bias, 2, cols, &features, &expected, &allowed,
+        );
+        let iter_trits: Vec<i8> = iter.iter().map(|&value| value as i8).collect();
+        let loss = library_loss(&iter_trits, &iter_bias, 2, cols, &features, &expected);
         println!(
-            "{:<14} {:>12} {:>10} {:>10} {:>10} {:>10} {:>8.4}",
+            "{:<14} {:>12} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>8.4}",
             label,
             format!("{}/{}/{}", tiers[0].len(), tiers[1].len(), tiers[2].len()),
             centroid_initial,
             centroid_final,
             trained_initial,
             trained_final,
+            iter_initial,
+            iter_final,
             loss
         );
     }
@@ -935,6 +962,113 @@ fn train_rows_from(
         }
     }
     weights
+}
+
+/// 感知机训练 + **bias 也参与更新**（误分类时 `b += target`）。
+fn train_rows_bias(
+    init_w: &[f32],
+    init_b: &[f32],
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+    rows: usize,
+    cols: usize,
+    epochs: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut weights = init_w.to_vec();
+    let mut bias = init_b.to_vec();
+    for row in 0..rows {
+        let mut w: Vec<f64> = (0..cols)
+            .map(|col| f64::from(weights[row * cols + col]))
+            .collect();
+        let mut b = f64::from(bias[row]);
+        for _ in 0..epochs {
+            let mut changed = false;
+            for (input, want) in features.iter().zip(expected) {
+                let target = f64::from(want[row].to_i8());
+                let score: f64 = w
+                    .iter()
+                    .zip(input)
+                    .map(|(a, x)| a * f64::from(*x))
+                    .sum::<f64>()
+                    + b;
+                let predicted = if score > 0.0 {
+                    1.0
+                } else if score < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                };
+                if predicted != target {
+                    for (slot, x) in w.iter_mut().zip(input) {
+                        *slot += target * f64::from(*x);
+                    }
+                    b += target;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for col in 0..cols {
+            weights[row * cols + col] = f32::from(sign(w[col]).to_i8());
+        }
+        bias[row] = b as f32;
+    }
+    (weights, bias)
+}
+
+/// 迭代「训练 → 三值化 → 继续训练」，bias 一起迭代。
+fn train_iterated_bias(
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+    rows: usize,
+    cols: usize,
+    rounds: usize,
+    epochs: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut weights = vec![0.0f32; rows * cols];
+    let mut bias = vec![0.0f32; rows];
+    for _ in 0..rounds.max(1) {
+        let (next_w, next_b) =
+            train_rows_bias(&weights, &bias, features, expected, rows, cols, epochs);
+        weights = next_w;
+        bias = next_b;
+    }
+    (weights, bias)
+}
+
+/// 通用 Run 包装：给定权重与 bias，跑同一套贪心并出读数。
+fn run_weights(
+    name: &str,
+    mut weights: Vec<f32>,
+    bias: Vec<f32>,
+    rows: usize,
+    cols: usize,
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+) -> Run {
+    let allowed: Vec<usize> = (0..cols).collect();
+    let (initial, final_, steps) = greedy(
+        &mut weights,
+        &bias,
+        rows,
+        cols,
+        features,
+        expected,
+        &allowed,
+    );
+    let trits: Vec<i8> = weights.iter().map(|&value| value as i8).collect();
+    Run {
+        name: name.to_string(),
+        rows,
+        cols_used: cols,
+        candidates: allowed.len() * rows * 2,
+        steps,
+        initial,
+        final_,
+        library_loss: library_loss(&trits, &bias, rows, cols, features, expected),
+    }
 }
 
 fn run_trained(
