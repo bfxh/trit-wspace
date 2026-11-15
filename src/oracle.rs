@@ -50,6 +50,29 @@ impl Behavior {
         }
         hash
     }
+
+    /// 输出序列里「相邻样本输出相同」的最大连续长度（1 = 无重复，0 = 空序列）。
+    ///
+    /// 这是 reasoning loop 的检测原语：循环会让连续输出重复变长。
+    /// 序列级后置条件可以用它表达「修复后不得出现超过 k 的连续重复」——
+    /// 单样本的 `== Behavior` 做不到这件事，因为循环是**跨样本**现象。
+    #[must_use]
+    pub fn max_run(&self) -> usize {
+        if self.outputs.is_empty() {
+            return 0;
+        }
+        let mut best = 1usize;
+        let mut run = 1usize;
+        for w in self.outputs.windows(2) {
+            if w[0] == w[1] {
+                run += 1;
+                best = best.max(run);
+            } else {
+                run = 1;
+            }
+        }
+        best
+    }
 }
 
 /// 有界验证集：输入向量与期望输出向量。
@@ -315,4 +338,46 @@ fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trit::Trit;
+
+    fn row(v: i8) -> Vec<Trit> {
+        vec![match v {
+            1 => Trit::Pos,
+            -1 => Trit::Neg,
+            _ => Trit::Zero,
+        }]
+    }
+
+    /// 全相同 → `max_run` = 序列长度（典型 reasoning loop）。
+    #[test]
+    fn max_run_all_same() {
+        let b = Behavior::from_outputs(vec![row(1), row(1), row(1)]);
+        assert_eq!(b.max_run(), 3);
+    }
+
+    /// 交替 → `max_run` = 1（无循环）。
+    #[test]
+    fn max_run_alternating() {
+        let b = Behavior::from_outputs(vec![row(1), row(-1), row(1), row(-1)]);
+        assert_eq!(b.max_run(), 1);
+    }
+
+    /// 部分重复 → 取最长 run。
+    #[test]
+    fn max_run_partial() {
+        let b = Behavior::from_outputs(vec![row(1), row(-1), row(-1), row(-1), row(1)]);
+        assert_eq!(b.max_run(), 3);
+    }
+
+    /// 空序列 → 0（不是 1，避免调用方把「没有样本」当成「有 1 个不重复」）。
+    #[test]
+    fn max_run_empty() {
+        let b = Behavior::from_outputs(Vec::new());
+        assert_eq!(b.max_run(), 0);
+    }
 }
