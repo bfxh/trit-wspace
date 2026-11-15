@@ -1,8 +1,8 @@
 //! 情绪调节：矛盾不只是「不舒服」，它会改变行为。
 //!
-//! 三段：轻度矛盾忍着去补自己；重度矛盾先解决；解决之后不再动手。
-//! 这是 `Blend::ambivalence` 真正接进 `motive` 的证据——不是它「觉得」该改，
-//! 是收益排序变了。
+//! 三段：轻度矛盾忍着去补自己；重度矛盾先「给个解释」；解释之后不再动手。
+//! 这是 `Blend::ambivalence` 与 `unexplained` 真正接进 `motive` 的证据——
+//! 不是它「觉得」该改，是收益排序变了。
 
 use trit_wspace::Trit;
 use trit_wspace::affect::Affect;
@@ -54,28 +54,36 @@ fn main() {
         cycle.view().ambivalence,
         cycle.choose().action.label()
     );
-    println!("  （重度矛盾压过了「补自己」——先解决它）");
+    println!("  （重度矛盾压过了「补自己」——但也不必急着丢了另一侧）");
 
-    println!("\n=== 3. 真的动手：承认一边 ===");
+    println!("\n=== 3. 真的动手：先给解释，不急着取舍 ===");
     let before = cycle.blend().ambivalence();
     let mut world = Same;
     let run = cycle.autonomous_step(&mut world).expect("step");
-    println!("  选了「{}」，解掉 {} 维", run.action.label(), run.resolved);
     println!(
-        "  矛盾度 {:.2} → {:.2}",
+        "  选了「{}」：解释 {} 维，解掉 {} 维",
+        run.action.label(),
+        run.explained,
+        run.resolved
+    );
+    println!(
+        "  矛盾度 {:.2}（还在）→ 未解释 {:.2}（已经没了）",
         before,
-        cycle.blend().ambivalence()
+        cycle.blend().unexplained()
     );
 
     println!("\n=== 4. 再问一次 ===");
     let again = cycle.autonomous_step(&mut world).expect("step");
     println!("  它选：{}", again.action.label());
-    println!("  （没有可解的矛盾了，就不该继续解）");
+    println!("  （已解释的矛盾不再需要动手——理解不等于消除）");
 
     // 可复跑断言
-    assert_eq!(cycle.blend().ambivalence(), 0.0, "矛盾已经解掉");
-    assert_eq!(run.action, Action::Resolve);
-    assert_eq!(run.resolved, 3, "三维都解了");
-    assert_ne!(again.action, Action::Resolve, "没矛盾了就不该再解");
-    println!("\n→ 四条断言成立");
+    assert_eq!(cycle.blend().ambivalence(), 1.0, "矛盾还在，没被压平");
+    assert_eq!(cycle.blend().unexplained(), 0.0, "但已被理解");
+    assert_eq!(run.action, Action::Explain);
+    assert_eq!(run.explained, 3, "三维都解释了");
+    assert_eq!(run.resolved, 0, "一个都没丢");
+    assert_ne!(again.action, Action::Explain, "已经解释过了");
+    assert_ne!(again.action, Action::Resolve, "也不用取舍了");
+    println!("\n→ 七条断言成立");
 }

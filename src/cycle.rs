@@ -154,9 +154,11 @@ pub struct Autonomous {
     pub rationale: &'static str,
     /// 预期能消掉多少位不确定性。
     pub expected_gain: f64,
+    /// `Explain` 真正解释了几个维度的矛盾（其他动作恒为 0）。
+    pub explained: usize,
     /// `Resolve` 真正解决了几个维度的矛盾（其他动作恒为 0）。
     pub resolved: usize,
-    /// 只有 `Observe` 会产生一次 `step`；`Speak` / `Resolve` / `Reflect` 不消耗世界。
+    /// 只有 `Observe` 会产生一次 `step`；`Speak` / `Explain` / `Resolve` / `Reflect` 不消耗世界。
     pub step: Option<Step>,
 }
 
@@ -444,6 +446,7 @@ impl Cycle {
                 .as_ref()
                 .is_some_and(|truth| self.predictor.seen(truth).unwrap_or(false)),
             ambivalence: self.blend.ambivalence(),
+            unexplained: self.blend.unexplained(),
         }
     }
 
@@ -469,6 +472,7 @@ impl Cycle {
     pub fn autonomous_step(&mut self, world: &mut impl World) -> Result<Autonomous> {
         let choice = self.choose();
         let mut resolved = 0usize;
+        let mut explained = 0usize;
         let step = match choice.action {
             Action::Observe => {
                 let (sense, observation, label) = world.observe();
@@ -488,6 +492,10 @@ impl Cycle {
                 self.self_model.claim(index, value)?;
                 None
             }
+            Action::Explain => {
+                explained = self.blend.explain_all();
+                None
+            }
             Action::Resolve => {
                 resolved = self.blend.resolve_all();
                 None
@@ -498,6 +506,7 @@ impl Cycle {
             action: choice.action,
             rationale: choice.rationale,
             expected_gain: choice.gain,
+            explained,
             resolved,
             step,
         })

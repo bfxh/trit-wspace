@@ -464,9 +464,9 @@ fn unreadable_reading_makes_it_look_again() {
     assert_eq!(taught.choose().action, Action::Reflect, "于是它歇着");
 }
 
-/// 二十六. **矛盾影响行为**：三维全对立时，自主决策选「承认一边」。
+/// 二十六. **解释优先于取舍**：三维全对立时，先给解释，不急着丢一侧。
 #[test]
-fn heavy_ambivalence_makes_it_resolve() {
+fn heavy_ambivalence_makes_it_explain() {
     let mut cycle = Cycle::new(4).expect("new");
     for _ in 0..6 {
         cycle.step(Affect::new(P, P, N), A1, 0).expect("step");
@@ -486,22 +486,24 @@ fn heavy_ambivalence_makes_it_resolve() {
     assert!((cycle.view().ambivalence - 1.0).abs() < 1e-9);
     assert_eq!(
         cycle.choose().action,
-        Action::Resolve,
-        "三维都在拉扯时，先解决矛盾"
+        Action::Explain,
+        "三维都在拉扯时，先解释，不急着取舍"
     );
 
     let mut world = ScriptWorld::new(vec![(Affect::new(P, P, N), A1.to_vec(), 0)]);
     let run = cycle.autonomous_step(&mut world).expect("step");
-    assert_eq!(run.action, Action::Resolve);
-    assert_eq!(run.resolved, 3, "三维都解了");
-    assert_eq!(cycle.blend().ambivalence(), 0.0, "矛盾消失");
+    assert_eq!(run.action, Action::Explain);
+    assert_eq!(run.explained, 3, "三维都解释了");
+    assert_eq!(run.resolved, 0, "一个都没丢");
+    assert_eq!(cycle.blend().ambivalence(), 1.0, "矛盾还在");
+    assert_eq!(cycle.blend().unexplained(), 0.0, "但已被理解");
 }
 
-/// 二十七. 矛盾解掉之后不再继续解——没有可解的不动手。
+/// 二十七. 解释之后不再动手——矛盾还在，但已被理解。
 #[test]
-fn resolved_ambivalence_stops_resolving() {
+fn explained_ambivalence_stops_acting() {
     let mut cycle = Cycle::new(4).expect("new");
-    // 先跑几拍建立实测值、把盲区降下来；否则「看世界」永远比「解矛盾」值
+    // 先跑几拍建立实测值；否则「看世界」永远比「处理矛盾」值
     for _ in 0..6 {
         cycle.step(Affect::new(P, P, N), A1, 0).expect("step");
     }
@@ -511,9 +513,11 @@ fn resolved_ambivalence_stops_resolving() {
     cycle.feel(torn);
     let mut world = ScriptWorld::new(vec![(Affect::new(P, P, N), A1.to_vec(), 0)]);
     let first = cycle.autonomous_step(&mut world).expect("first");
-    assert_eq!(first.action, Action::Resolve, "矛盾重时先解矛盾");
-    assert_eq!(cycle.blend().ambivalence(), 0.0);
+    assert_eq!(first.action, Action::Explain, "先解释，不急着取舍");
+    assert_eq!(cycle.blend().ambivalence(), 1.0, "矛盾还在");
+    assert_eq!(cycle.blend().unexplained(), 0.0, "但已被理解");
 
     let again = cycle.autonomous_step(&mut world).expect("second");
-    assert_ne!(again.action, Action::Resolve, "已经没矛盾了，不该再解");
+    assert_ne!(again.action, Action::Explain, "已经解释过了");
+    assert_ne!(again.action, Action::Resolve, "也不用取舍了");
 }

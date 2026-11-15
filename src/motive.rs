@@ -58,6 +58,12 @@ pub const RESOLVE_GAIN: f64 = 2.0;
 /// 承认一边的代价（丢掉另一侧的信息不是免费的）。
 pub const RESOLVE_COST: f64 = 0.3;
 
+/// 解释一维矛盾能消掉多少「未解释的」不确定性。
+pub const EXPLAIN_GAIN: f64 = 2.5;
+
+/// 解释的代价（挂一个解释比直接丢掉一侧便宜，但仍然不是免费的）。
+pub const EXPLAIN_COST: f64 = 0.1;
+
 /// 世界：它只能回答「这一拍你看到什么」，不替它决定看什么。
 pub trait World {
     /// 世界的一拍：这一拍测到的感受、观测模式、标签。
@@ -71,6 +77,8 @@ pub enum Action {
     Observe,
     /// 把第 `index` 条自我断言照实测补上。
     Speak(usize),
+    /// 给一维矛盾挂一个「解释」——矛盾还在，但它被理解了。
+    Explain,
     /// 在一维矛盾上「承认一边」——消掉矛盾，代价是丢掉另一侧。
     Resolve,
     /// 什么都不做。
@@ -84,8 +92,9 @@ impl Action {
         match self {
             Self::Observe => 0,
             Self::Speak(_) => 1,
-            Self::Resolve => 2,
-            Self::Reflect => 3,
+            Self::Explain => 2,
+            Self::Resolve => 3,
+            Self::Reflect => 4,
         }
     }
 
@@ -95,6 +104,7 @@ impl Action {
         match self {
             Self::Observe => "看一眼世界",
             Self::Speak(_) => "补一条自我描述",
+            Self::Explain => "给个解释",
             Self::Resolve => "承认一边",
             Self::Reflect => "什么都不做",
         }
@@ -125,15 +135,17 @@ pub struct View {
     pub state_seen: bool,
     /// 感受里的矛盾度（0..=1）——同一维度上 Pos 与 Neg 同时在场。
     pub ambivalence: f64,
+    /// 其中**还未被解释**的部分（0..=1）——已解释的矛盾不该急着取舍。
+    pub unexplained: f64,
 }
 
 /// 给所有候选动作打分，按收益降序返回。
 ///
-/// 四个动作总是全部列出（`Speak` 只在有未知断言时出现），所以结果非空——
+/// 五个动作总是全部列出（`Speak` 只在有未知断言时出现），所以结果非空——
 /// 调用方总能拿到一个选择，包括「什么都不做」。
 #[must_use]
 pub fn propose(view: &View) -> Vec<Proposal> {
-    let mut proposals = Vec::with_capacity(4);
+    let mut proposals = Vec::with_capacity(5);
 
     if let Some(index) = view.first_unknown {
         proposals.push(Proposal {
@@ -144,12 +156,22 @@ pub fn propose(view: &View) -> Vec<Proposal> {
     }
 
     proposals.push(Proposal {
-        action: Action::Resolve,
-        gain: view.ambivalence * RESOLVE_GAIN - RESOLVE_COST,
-        rationale: if view.ambivalence > 0.0 {
-            "有维度在互相拉扯，承认一边能把它消掉"
+        action: Action::Explain,
+        gain: view.unexplained * EXPLAIN_GAIN - EXPLAIN_COST,
+        rationale: if view.unexplained > 0.0 {
+            "有维度在互相拉扯，给它一个解释比丢掉一侧更好"
         } else {
-            "没有矛盾可解，动手只会损失信息"
+            "没有未解释的矛盾，解释也无从谈起"
+        },
+    });
+
+    proposals.push(Proposal {
+        action: Action::Resolve,
+        gain: view.unexplained * RESOLVE_GAIN - RESOLVE_COST,
+        rationale: if view.unexplained > 0.0 {
+            "矛盾还没被理解，只能先承认一边把它压下去"
+        } else {
+            "没有未解释的矛盾，取舍只会白白丢信息"
         },
     });
 

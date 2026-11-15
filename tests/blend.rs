@@ -197,3 +197,42 @@ fn resolve_all_counts_dimensions() {
     assert_eq!(blend.ambivalence(), 0.0);
     assert_eq!(blend.count(), 1, "只剩全正那一个（等强保留 Pos）");
 }
+
+/// 16. 解释不消除矛盾：`ambivalence` 不变，但 `unexplained` 降下来。
+#[test]
+fn explain_marks_the_conflict_without_removing_it() {
+    let mut blend = Blend::new().with(happy(), 2).with(sad(), 2);
+    let before = blend.ambivalence();
+    assert!(blend.explain(0), "愉悦维有矛盾，可以解释");
+    assert_eq!(blend.ambivalence(), before, "矛盾还在");
+    assert_eq!(blend.explained_count(), 1);
+    assert!(
+        blend.unexplained() < blend.ambivalence(),
+        "已解释的部分不算「未解释」"
+    );
+    assert_eq!(blend.count(), 2, "两侧都还在——这正是与 resolve 的区别");
+}
+
+/// 17. 解释之后再取舍：矛盾没了，解释标记也随之失效。
+#[test]
+fn resolve_clears_the_explanation() {
+    let mut blend = Blend::new().with(happy(), 2).with(sad(), 2);
+    blend.explain(0);
+    assert_eq!(blend.explained_count(), 1);
+    assert!(blend.resolve(0));
+    assert_eq!(blend.ambivalence(), 0.0);
+    assert_eq!(blend.explained_count(), 0, "矛盾没了，解释也就不存在了");
+}
+
+/// 18. `explain_all` 返回新解释了几个维度。
+#[test]
+fn explain_all_counts_dimensions() {
+    let mut blend = Blend::new()
+        .with(Affect::new(P, P, P), 2)
+        .with(Affect::new(N, N, N), 2);
+    assert_eq!(blend.explain_all(), 3);
+    assert_eq!(blend.explained_count(), 3);
+    assert_eq!(blend.ambivalence(), 1.0, "矛盾还在——解释不是消除");
+    assert_eq!(blend.unexplained(), 0.0, "但都已被理解");
+    assert_eq!(blend.count(), 2, "两侧都还在");
+}

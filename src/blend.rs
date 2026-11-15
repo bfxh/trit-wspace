@@ -38,6 +38,8 @@ pub const MAX_STRENGTH: u8 = 2;
 pub struct Blend {
     /// 27 态各自的强度：`0` 不在场，`1` 弱，`2` 强。
     strengths: [u8; STATES],
+    /// 已「解释」的维度（第 `dim` 位为 1 即该维矛盾已被理解，但仍未被消除）。
+    explained: u8,
 }
 
 impl Default for Blend {
@@ -52,6 +54,7 @@ impl Blend {
     pub const fn new() -> Self {
         Self {
             strengths: [0; STATES],
+            explained: 0,
         }
     }
 
@@ -184,22 +187,79 @@ impl Blend {
         }
     }
 
-    /// 合并：逐态取较大强度。
+    /// 合并：逐态取较大强度，解释标记取并集。
     pub fn merge(&mut self, other: &Self) {
         for (slot, value) in self.strengths.iter_mut().zip(other.strengths) {
             *slot = (*slot).max(value);
         }
+        self.explained |= other.explained;
     }
 
     /// 清空。
     pub fn clear(&mut self) {
         self.strengths = [0; STATES];
+        self.explained = 0;
     }
 
     /// 某一种感受的强度。
     #[must_use]
     pub fn strength_of(&self, affect: &Affect) -> u8 {
         self.strengths[index(affect)]
+    }
+
+    /// 这一维上是否同时有 `Pos` 与 `Neg`。
+    fn dim_conflicted(&self, dim: usize) -> bool {
+        let active = self.active();
+        let mut positive = false;
+        let mut negative = false;
+        for (affect, _) in &active {
+            match affect.encode()[dim] {
+                Trit::Pos => positive = true,
+                Trit::Neg => negative = true,
+                Trit::Zero => {}
+            }
+        }
+        positive && negative
+    }
+
+    /// 给一维矛盾挂一个「解释」：**矛盾还在，但被理解了**。
+    ///
+    /// 这是与 [`Self::resolve`] 相反的一条路——`resolve` 丢掉一侧（取舍），
+    /// `explain` 保留两侧、只标记「我知道它为什么矛盾」。返回是否是新的解释。
+    pub fn explain(&mut self, dim: usize) -> bool {
+        if dim >= DIMS || (self.explained & (1u8 << dim)) != 0 {
+            return false;
+        }
+        if !self.dim_conflicted(dim) {
+            return false;
+        }
+        self.explained |= 1u8 << dim;
+        true
+    }
+
+    /// 每维都试着解释，返回新解释了几个维度。
+    pub fn explain_all(&mut self) -> usize {
+        (0..DIMS).filter(|dim| self.explain(*dim)).count()
+    }
+
+    /// 已解释且仍然矛盾的维度数。
+    #[must_use]
+    pub fn explained_count(&self) -> usize {
+        (0..DIMS)
+            .filter(|dim| (self.explained & (1u8 << *dim)) != 0 && self.dim_conflicted(*dim))
+            .count()
+    }
+
+    /// **未解释**的矛盾度——`resolve` 该不该急，看这个而不是 [`Self::ambivalence`]。
+    ///
+    /// 已解释的矛盾不再算「需要动手」：理解不等于消除，但足以让人不再急着取舍。
+    #[must_use]
+    pub fn unexplained(&self) -> f64 {
+        let dims = self.conflict_dims();
+        if dims == 0 {
+            return 0.0;
+        }
+        (dims - self.explained_count()) as f64 / DIMS as f64
     }
 
     /// 在一维上「承认一边」：保留强度更大的一侧，把另一侧的感受清掉。
@@ -242,6 +302,8 @@ impl Blend {
         for state in losers {
             self.strengths[state] = 0;
         }
+        // 那一维不再矛盾了，解释标记也随之失效
+        self.explained &= !(1u8 << dim);
         true
     }
 
