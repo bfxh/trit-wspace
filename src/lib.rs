@@ -115,6 +115,7 @@ pub mod shard;
 pub mod snn;
 pub mod state_machine;
 pub mod stats;
+pub mod stdp;
 pub mod task;
 pub mod task_merge;
 pub mod teacher_f32;
