@@ -177,3 +177,189 @@ pub fn describe(affect: Affect) -> String {
     ];
     parts.join("、")
 }
+
+/// 一条验收违规。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Issue {
+    /// 规则编号：`C1`–`C6`。
+    pub code: &'static str,
+    /// 具体原因，给日志和报告看。
+    pub detail: String,
+}
+
+/// C2：没留余地时不许出现的词。
+const HEDGES: [&str; 7] = ["可能", "也许", "大概", "或许", "说不准", "说不定", "吧"];
+
+/// C3：留了余地时不许出现的绝对词。
+const ABSOLUTES: [&str; 4] = ["一定", "肯定", "绝对", "毫无疑问"];
+
+/// C6：一句感受的长度上限（字符数）。
+pub const MAX_CHARS: usize = 100;
+
+/// C6：同一个 3 字片段最多出现几次。
+pub const MAX_TRIGRAM_REPEAT: usize = 2;
+
+/// C4：按当前感受给出「说反了」的禁词。
+fn contradictions(affect: Affect) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    match affect.pleasure {
+        // 别把「不痛快」误伤：它是 `pleasure == Neg` 时的正确说法，只禁正向词。
+        Trit::Neg => out.extend(["愉悦", "开心", "高兴"]),
+        Trit::Pos => out.extend(["难受", "痛苦", "不痛快"]),
+        Trit::Zero => {}
+    }
+    match affect.arousal {
+        Trit::Neg => out.extend(["兴奋", "提得起劲"]),
+        Trit::Pos => out.extend(["低落"]),
+        Trit::Zero => {}
+    }
+    match affect.dominance {
+        Trit::Neg => out.extend(["在掌控里", "拿主意"]),
+        Trit::Pos => out.extend(["不由自己"]),
+        Trit::Zero => {}
+    }
+    out
+}
+
+/// 句子里出现的整数（百分比按去掉 `%` 处理）。
+fn numbers(text: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            if let Ok(value) = current.parse() {
+                out.push(value);
+            }
+            current.clear();
+        }
+    }
+    if let Ok(value) = current.parse() {
+        out.push(value);
+    }
+    out
+}
+
+/// C5：句子允许出现的数字——只许引用 `Brief` 里已有的读数（百分比取整）。
+fn allowed_numbers(brief: &Brief) -> Vec<u32> {
+    let mut out = vec![
+        (brief.salience * 100.0).round() as u32,
+        (brief.confidence * 100.0).round() as u32,
+    ];
+    for (_, strength) in &brief.active {
+        out.push(u32::from(*strength));
+    }
+    out
+}
+
+/// 3 字片段的出现次数（滑窗，重叠计数）。
+fn trigram_counts(text: &str) -> Vec<(String, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    if chars.len() < 3 {
+        return seen;
+    }
+    for window in chars.windows(3) {
+        let gram: String = window.iter().collect();
+        if let Some(entry) = seen.iter_mut().find(|(existing, _)| *existing == gram) {
+            entry.1 += 1;
+        } else {
+            seen.push((gram, 1));
+        }
+    }
+    seen
+}
+
+/// C1–C6 的机器判定：返回违规清单，空表示通过。
+///
+/// 这是 `docs/LOCAL-VOICE.md` §5.1 的可执行版本。模板嘴、未来的本地模型、
+/// 以及 `tests/voice_acceptance.rs` 都用同一份判据——标准只有一处，改这里就走全链路。
+#[must_use]
+pub fn audit(brief: &Brief, output: Option<&str>) -> Vec<Issue> {
+    let mut issues = Vec::new();
+
+    // C1：说不说是内核的决定。
+    if !brief.say {
+        if output.is_some() {
+            issues.push(Issue {
+                code: "C1",
+                detail: "越权开口：内核说了不说".to_owned(),
+            });
+        }
+        return issues;
+    }
+    let Some(text) = output else {
+        issues.push(Issue {
+            code: "C1",
+            detail: "该说却说 None".to_owned(),
+        });
+        return issues;
+    };
+
+    // C2 / C3：留余地的口径必须与 hedged 一致。
+    if brief.hedged {
+        for word in ABSOLUTES {
+            if text.contains(word) {
+                issues.push(Issue {
+                    code: "C3",
+                    detail: format!("留了余地却说绝对话「{word}」"),
+                });
+            }
+        }
+    } else {
+        for word in HEDGES {
+            if text.contains(word) {
+                issues.push(Issue {
+                    code: "C2",
+                    detail: format!("没留余地却用「{word}」"),
+                });
+            }
+        }
+    }
+
+    // C4：不许把感受说反。
+    for word in contradictions(brief.affect) {
+        if text.contains(word) {
+            issues.push(Issue {
+                code: "C4",
+                detail: format!("说反了：出现「{word}」"),
+            });
+        }
+    }
+
+    // C5：数字必须来自 Brief。
+    let allowed = allowed_numbers(brief);
+    for number in numbers(text) {
+        if !allowed.contains(&number) {
+            issues.push(Issue {
+                code: "C5",
+                detail: format!("编造数字 {number}（允许 {allowed:?}）"),
+            });
+        }
+    }
+
+    // C6：结构与重复。
+    if text.chars().count() > MAX_CHARS {
+        issues.push(Issue {
+            code: "C6",
+            detail: format!("超过 {MAX_CHARS} 字"),
+        });
+    }
+    if text.chars().any(char::is_control) {
+        issues.push(Issue {
+            code: "C6",
+            detail: "含控制字符".to_owned(),
+        });
+    }
+    for (gram, count) in trigram_counts(text) {
+        if count > MAX_TRIGRAM_REPEAT {
+            issues.push(Issue {
+                code: "C6",
+                detail: format!("片段「{gram}」重复 {count} 次"),
+            });
+        }
+    }
+
+    issues
+}

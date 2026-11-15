@@ -134,11 +134,7 @@ fn xorshift(state: &mut u64) -> f32 {
 impl Lm {
     fn new(vocab: Vec<char>) -> Self {
         let v = vocab.len();
-        let index = vocab
-            .iter()
-            .enumerate()
-            .map(|(i, ch)| (*ch, i))
-            .collect();
+        let index = vocab.iter().enumerate().map(|(i, ch)| (*ch, i)).collect();
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut scale = |count: usize| {
             (0..count)

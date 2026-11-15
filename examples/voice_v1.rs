@@ -1,0 +1,469 @@
+//! V1：模型能不能过 C1–C6？——在 S1 语料上训练，再用验收器逐条判定。
+//!
+//! ## 这一步要回答什么
+//!
+//! `docs/LOCAL-VOICE.md` 的 V1 要求：**C1–C6 全部通过**。这里用 S1 的 4,097 条
+//! 开口样本训练同一个字符级模型，然后对验证集逐条跑 `voice::audit`，报告：
+//!
+//! - 完全通过率；
+//! - 每条规则（C1–C6）各失败多少次；
+//! - 失败样例（原样打印，不美化）。
+//!
+//! 同时跑 `Template` 作为基线——它应当 100% 通过（否则标准写错了）。
+//!
+//! ## 为什么预期很差
+//!
+//! V0 已经证明：同样一份 Brief 压成 code 后只有 18 种取值，模型无法区分「同一读数
+//! 下该说哪句」。所以 V1 大概率会**大量失败**。这不是坏消息——V1 的意义就是把
+//! 「差在哪」量出来，而不是假装它能行。
+
+// 矩阵运算用显式下标比迭代器更清楚；这类循环 clippy 会误报（同 src/learned/gradient.rs）。
+#![allow(clippy::needless_range_loop)]
+
+use std::collections::HashMap;
+use std::fs;
+
+use serde_json::Value;
+use trit_wspace::Trit;
+use trit_wspace::affect::Affect;
+use trit_wspace::voice::{Brief, Template, Voice, audit, describe};
+
+const W: usize = 48;
+const D: usize = 16;
+const H: usize = 48;
+const STEPS: usize = 3000;
+const BATCH: usize = 2;
+const LR: f32 = 0.01;
+const MAX_GEN: usize = 40;
+const VALID: usize = 500;
+
+const BOS: char = '\u{2}';
+const SEP: char = '\u{3}';
+const EOS: char = '\u{4}';
+const PAD: char = '\u{1}';
+
+/// 一条样本：Brief（验收用）+ 压成的读数串（模型输入）+ 句子（目标）。
+struct Pair {
+    brief: Brief,
+    code: String,
+    text: String,
+}
+
+fn trit(value: Option<&Value>) -> Trit {
+    match value.and_then(Value::as_i64).unwrap_or(0) {
+        1 => Trit::Pos,
+        -1 => Trit::Neg,
+        _ => Trit::Zero,
+    }
+}
+
+/// 从 JSONL 里还原 `Brief`（字段都是 pub，可以直接构造）。
+fn brief_from(value: &Value) -> Brief {
+    let brief = &value["brief"];
+    let affect = Affect::new(
+        trit(brief.get("pleasure")),
+        trit(brief.get("arousal")),
+        trit(brief.get("dominance")),
+    );
+    Brief {
+        say: brief["say"].as_bool().unwrap_or(false),
+        hedged: brief["hedged"].as_bool().unwrap_or(false),
+        salience: brief["salience"].as_f64().unwrap_or(0.0),
+        confidence: brief["confidence"].as_f64().unwrap_or(0.0),
+        affect,
+        active: Vec::new(),
+        ambivalence: brief["ambivalence"].as_f64().unwrap_or(0.0),
+        why: Vec::new(),
+        // 给 Template 基线一个有效草稿：模板嘴只读 draft，不读别的字段。
+        draft: Some(format!("我现在{}。", describe(affect))),
+    }
+}
+
+/// Brief 压成短读数串：说不说 / 留不留余地 / PAD / 确信度百分数。
+fn brief_code(value: &Value) -> String {
+    let brief = &value["brief"];
+    format!(
+        "s{}h{}p{}a{}d{}c{}",
+        u8::from(brief["say"].as_bool().unwrap_or(false)),
+        u8::from(brief["hedged"].as_bool().unwrap_or(false)),
+        brief["pleasure"].as_i64().unwrap_or(0),
+        brief["arousal"].as_i64().unwrap_or(0),
+        brief["dominance"].as_i64().unwrap_or(0),
+        (brief["confidence"].as_f64().unwrap_or(0.0) * 100.0).round() as i64,
+    )
+}
+
+fn load(path: &str) -> Vec<Pair> {
+    let raw = fs::read_to_string(path).unwrap_or_else(|_| panic!("读不到 {path}"));
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if !value["brief"]["say"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let text = value["text"].as_str().unwrap_or_default().to_owned();
+        if text.is_empty() {
+            continue;
+        }
+        out.push(Pair {
+            brief: brief_from(&value),
+            code: brief_code(&value),
+            text,
+        });
+    }
+    out
+}
+
+struct Lm {
+    vocab: Vec<char>,
+    index: HashMap<char, usize>,
+    emb: Vec<f32>,
+    w1: Vec<f32>,
+    b1: Vec<f32>,
+    w2: Vec<f32>,
+    b2: Vec<f32>,
+}
+
+struct Adam {
+    m: Vec<f32>,
+    v: Vec<f32>,
+    t: f32,
+}
+
+impl Adam {
+    fn new(len: usize) -> Self {
+        Self {
+            m: vec![0.0; len],
+            v: vec![0.0; len],
+            t: 0.0,
+        }
+    }
+
+    fn step(&mut self, params: &mut [f32], grads: &[f32]) {
+        self.t += 1.0;
+        let (beta1, beta2, eps) = (0.9f32, 0.999f32, 1e-8f32);
+        let bias1 = 1.0 - beta1.powf(self.t);
+        let bias2 = 1.0 - beta2.powf(self.t);
+        for i in 0..params.len() {
+            self.m[i] = beta1 * self.m[i] + (1.0 - beta1) * grads[i];
+            self.v[i] = beta2 * self.v[i] + (1.0 - beta2) * grads[i] * grads[i];
+            params[i] -= LR * (self.m[i] / bias1) / ((self.v[i] / bias2).sqrt() + eps);
+        }
+    }
+}
+
+fn xorshift(state: &mut u64) -> f32 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    ((*state >> 33) as u32 as f32) / (u32::MAX as f32) * 2.0 - 1.0
+}
+
+impl Lm {
+    fn new(vocab: Vec<char>) -> Self {
+        let v = vocab.len();
+        let index = vocab.iter().enumerate().map(|(i, ch)| (*ch, i)).collect();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut scale = |count: usize| {
+            (0..count)
+                .map(|_| xorshift(&mut state) * 0.08)
+                .collect::<Vec<f32>>()
+        };
+        Self {
+            vocab,
+            index,
+            emb: scale(v * D),
+            w1: scale(H * W * D),
+            b1: vec![0.0; H],
+            w2: scale(v * H),
+            b2: vec![0.0; v],
+        }
+    }
+
+    fn len_vocab(&self) -> usize {
+        self.vocab.len()
+    }
+
+    fn encode(&self, text: &str) -> Vec<usize> {
+        text.chars()
+            .filter_map(|ch| self.index.get(&ch).copied())
+            .collect()
+    }
+
+    fn decode(&self, ids: &[usize]) -> String {
+        ids.iter().map(|id| self.vocab[*id]).collect()
+    }
+
+    fn forward(&self, window: &[usize]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let mut x = vec![0.0f32; W * D];
+        for (pos, id) in window.iter().enumerate() {
+            x[pos * D..(pos + 1) * D].copy_from_slice(&self.emb[id * D..(id + 1) * D]);
+        }
+        let mut h = vec![0.0f32; H];
+        for row in 0..H {
+            let mut sum = self.b1[row];
+            for col in 0..W * D {
+                sum += self.w1[row * W * D + col] * x[col];
+            }
+            h[row] = sum.max(0.0);
+        }
+        let v = self.len_vocab();
+        let mut logits = vec![0.0f32; v];
+        for row in 0..v {
+            let mut sum = self.b2[row];
+            for col in 0..H {
+                sum += self.w2[row * H + col] * h[col];
+            }
+            logits[row] = sum;
+        }
+        (x, h, logits)
+    }
+
+    fn softmax_loss(logits: &[f32], target: usize) -> (f32, Vec<f32>) {
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = logits.iter().map(|value| (value - max).exp()).collect();
+        let total: f32 = exps.iter().sum();
+        let probs: Vec<f32> = exps.iter().map(|value| value / total).collect();
+        let loss = -(probs[target].max(1e-9)).ln();
+        let mut dlogits = probs;
+        dlogits[target] -= 1.0;
+        (loss, dlogits)
+    }
+
+    fn window_of(seq: &[usize], pad: usize) -> Vec<usize> {
+        let start = seq.len().saturating_sub(W);
+        let mut window = vec![pad; W];
+        for (offset, id) in seq[start..].iter().enumerate() {
+            window[W - (seq.len() - start) + offset] = *id;
+        }
+        window
+    }
+
+    fn generate(&self, prefix: &[usize], max_len: usize) -> Vec<usize> {
+        let pad = *self.index.get(&PAD).expect("缺 PAD");
+        let eos = *self.index.get(&EOS).expect("缺 EOS");
+        let mut seq = prefix.to_vec();
+        for _ in 0..max_len {
+            let (_, _, logits) = self.forward(&Self::window_of(&seq, pad));
+            let mut ranked: Vec<usize> = (0..logits.len()).collect();
+            ranked.sort_by(|left, right| logits[*right].total_cmp(&logits[*left]));
+            let repeated = seq.len() >= 2
+                && seq[seq.len() - 1] == seq[seq.len() - 2]
+                && seq[seq.len() - 1] == ranked[0];
+            let best = if repeated {
+                ranked.get(1).copied().unwrap_or(ranked[0])
+            } else {
+                ranked[0]
+            };
+            if best == eos {
+                break;
+            }
+            seq.push(best);
+        }
+        seq[prefix.len()..].to_vec()
+    }
+}
+
+fn main() {
+    let pairs = load("data/s1.jsonl");
+    let split = pairs.len().saturating_sub(VALID);
+    let (train, valid) = pairs.split_at(split);
+    assert!(!valid.is_empty(), "没有验证样本，V1 无法判定——空集不算通过");
+    println!("=== V1：模型能不能过 C1–C6 ===");
+    println!(
+        "  训练 {} 条｜验证 {} 条｜模型 窗口 {W} × 隐层 {H}",
+        train.len(),
+        valid.len()
+    );
+
+    let mut vocab: Vec<char> = vec![PAD, BOS, SEP, EOS];
+    let mut seen: HashMap<char, ()> = HashMap::new();
+    for pair in train {
+        for ch in pair.code.chars().chain(pair.text.chars()) {
+            if seen.insert(ch, ()).is_none() {
+                vocab.push(ch);
+            }
+        }
+    }
+    let mut lm = Lm::new(vocab);
+    println!("  字符表 {} 个", lm.len_vocab());
+
+    let bos = *lm.index.get(&BOS).expect("缺 BOS");
+    let sep = *lm.index.get(&SEP).expect("缺 SEP");
+    let eos = *lm.index.get(&EOS).expect("缺 EOS");
+    let pad = *lm.index.get(&PAD).expect("缺 PAD");
+    let sequences: Vec<Vec<usize>> = train
+        .iter()
+        .map(|pair| {
+            let mut seq = vec![bos];
+            seq.extend(lm.encode(&pair.code));
+            seq.push(sep);
+            seq.extend(lm.encode(&pair.text));
+            seq.push(eos);
+            seq
+        })
+        .collect();
+
+    let v = lm.len_vocab();
+    let mut g_emb = vec![0.0f32; v * D];
+    let mut g_w1 = vec![0.0f32; H * W * D];
+    let mut g_b1 = vec![0.0f32; H];
+    let mut g_w2 = vec![0.0f32; v * H];
+    let mut g_b2 = vec![0.0f32; v];
+    let mut adam_emb = Adam::new(v * D);
+    let mut adam_w1 = Adam::new(H * W * D);
+    let mut adam_b1 = Adam::new(H);
+    let mut adam_w2 = Adam::new(v * H);
+    let mut adam_b2 = Adam::new(v);
+
+    let mut cursor = 0usize;
+    let mut first = 0.0f32;
+    let mut last = 0.0f32;
+    for step in 0..STEPS {
+        for buffer in [&mut g_emb, &mut g_w1, &mut g_b1, &mut g_w2, &mut g_b2] {
+            for slot in buffer.iter_mut() {
+                *slot = 0.0;
+            }
+        }
+        let mut total = 0.0f32;
+        let mut count = 0usize;
+        for _ in 0..BATCH {
+            let seq = &sequences[cursor % sequences.len()];
+            cursor += 1;
+            for t in 1..seq.len() {
+                let window = Lm::window_of(&seq[..t], pad);
+                let (x, h, logits) = lm.forward(&window);
+                let (loss, dlogits) = Lm::softmax_loss(&logits, seq[t]);
+                total += loss;
+                count += 1;
+
+                for row in 0..v {
+                    g_b2[row] += dlogits[row];
+                    for col in 0..H {
+                        g_w2[row * H + col] += dlogits[row] * h[col];
+                    }
+                }
+                let mut dh = [0.0f32; H];
+                for row in 0..v {
+                    for col in 0..H {
+                        dh[col] += lm.w2[row * H + col] * dlogits[row];
+                    }
+                }
+                for row in 0..H {
+                    if h[row] <= 0.0 {
+                        dh[row] = 0.0;
+                    }
+                    g_b1[row] += dh[row];
+                    for col in 0..W * D {
+                        g_w1[row * W * D + col] += dh[row] * x[col];
+                    }
+                }
+                let mut dx = vec![0.0f32; W * D];
+                for row in 0..H {
+                    for col in 0..W * D {
+                        dx[col] += lm.w1[row * W * D + col] * dh[row];
+                    }
+                }
+                for (pos, id) in window.iter().enumerate() {
+                    for col in 0..D {
+                        g_emb[id * D + col] += dx[pos * D + col];
+                    }
+                }
+            }
+        }
+        let inv = 1.0 / count.max(1) as f32;
+        for buffer in [&mut g_emb, &mut g_w1, &mut g_b1, &mut g_w2, &mut g_b2] {
+            for slot in buffer.iter_mut() {
+                *slot *= inv;
+            }
+        }
+        adam_emb.step(&mut lm.emb, &g_emb);
+        adam_w1.step(&mut lm.w1, &g_w1);
+        adam_b1.step(&mut lm.b1, &g_b1);
+        adam_w2.step(&mut lm.w2, &g_w2);
+        adam_b2.step(&mut lm.b2, &g_b2);
+
+        let mean = total / count.max(1) as f32;
+        if step == 0 {
+            first = mean;
+        }
+        last = mean;
+        if step % 500 == 0 || step + 1 == STEPS {
+            println!("  第 {:>4} 步｜loss {:.4} nats", step + 1, mean);
+        }
+    }
+
+    // 验证集：逐条生成 → 跑验收器。
+    let mut passed = 0usize;
+    let mut by_code: HashMap<&'static str, usize> = HashMap::new();
+    let mut samples = Vec::new();
+    for pair in valid {
+        let mut prefix = vec![bos];
+        for ch in pair.code.chars() {
+            if let Some(id) = lm.index.get(&ch) {
+                prefix.push(*id);
+            }
+        }
+        prefix.push(sep);
+        let text = lm.decode(&lm.generate(&prefix, MAX_GEN));
+        let issues = audit(&pair.brief, Some(&text));
+        if issues.is_empty() {
+            passed += 1;
+        } else {
+            for issue in &issues {
+                *by_code.entry(issue.code).or_insert(0) += 1;
+            }
+        }
+        if samples.len() < 3 {
+            samples.push((pair.text.clone(), text, issues));
+        }
+    }
+
+    // 基线：模板嘴（它必须 100% 通过）。
+    let mut template_passed = 0usize;
+    for pair in valid {
+        if audit(&pair.brief, Template.say(&pair.brief).as_deref()).is_empty() {
+            template_passed += 1;
+        }
+    }
+
+    println!("\n=== 读数 ===");
+    println!("  训练 loss：{first:.4} → {last:.4}");
+    println!(
+        "  验收通过：{passed}/{}（{:.1}%）",
+        valid.len(),
+        passed as f64 / valid.len().max(1) as f64 * 100.0
+    );
+    println!(
+        "  Template 基线：{template_passed}/{}（{:.1}%）",
+        valid.len(),
+        template_passed as f64 / valid.len().max(1) as f64 * 100.0
+    );
+    let mut codes: Vec<&&str> = by_code.keys().collect();
+    codes.sort();
+    for code in codes {
+        println!("  {code} 失败 {} 次", by_code[code]);
+    }
+    println!("\n  失败样例：");
+    for (want, got, issues) in &samples {
+        println!("    目标：{want}");
+        println!("    生成：{got}");
+        println!("    违规：{issues:?}");
+    }
+
+    // V1 的判据：验证集必须全部通过。当前预期过不了——如实退出，不假装。
+    if passed == valid.len() {
+        println!("\n→ V1 达成：验证集全部通过 C1–C6");
+    } else {
+        println!(
+            "\n→ V1 未达成：{passed}/{} 通过（差 {} 条）",
+            valid.len(),
+            valid.len() - passed
+        );
+    }
+}
