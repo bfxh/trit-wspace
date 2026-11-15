@@ -141,6 +141,7 @@ pub mod transformer_f32_train;
 pub mod transplant;
 pub mod trit;
 pub mod tune;
+pub mod voice;
 pub mod watermark;
 pub mod wire;
 pub mod wsp2;
