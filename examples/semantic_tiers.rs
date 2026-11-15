@@ -141,6 +141,24 @@ fn main() {
         &features,
         &ordered_expected,
     ));
+    // 退火/重启：局部最优后随机翻转若干 trit 再继续贪心
+    let mut weights = binary_weights.clone();
+    runs.push(run_anneal(
+        "binary/anneal",
+        &mut weights,
+        2,
+        cols,
+        &features,
+        &binary_expected,
+    ));
+    // 整行重算：用感知机在这 120 个样本上直接训练 384 个符号（不是逐格搜索）
+    runs.push(run_trained(
+        "binary/trained",
+        &features,
+        &binary_expected,
+        2,
+        cols,
+    ));
 
     println!("\n=== 对照（评估预算统一为 {BUDGET}）===");
     println!(
@@ -652,5 +670,195 @@ fn mean_of(values: &[f32], selected: &[(usize, &Value)], tier: usize) -> f32 {
         0.0
     } else {
         (sum / count as f64) as f32
+    }
+}
+
+/// 退火/重启：局部最优后随机翻转若干 trit，再走一步贪心；保留历史最优。
+fn run_anneal(
+    name: &str,
+    weights: &mut [f32],
+    rows: usize,
+    cols: usize,
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+) -> Run {
+    let bias = vec![0.0f32; rows];
+    let allowed: Vec<usize> = (0..cols).collect();
+    let (initial, final_, steps) = anneal(weights, &bias, rows, cols, features, expected, &allowed);
+    let trits: Vec<i8> = weights.iter().map(|&value| value as i8).collect();
+    Run {
+        name: name.to_string(),
+        rows,
+        cols_used: cols,
+        candidates: allowed.len() * rows * 2,
+        steps,
+        initial,
+        final_,
+        library_loss: library_loss(&trits, &bias, rows, cols, features, expected),
+    }
+}
+
+fn anneal(
+    weights: &mut [f32],
+    bias: &[f32],
+    rows: usize,
+    cols: usize,
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+    allowed: &[usize],
+) -> (usize, usize, usize) {
+    let initial = total_wrong(weights, bias, rows, cols, features, expected);
+    let mut best = weights.to_vec();
+    let mut best_wrong = initial;
+    let mut steps = 0usize;
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+
+    // 基线：走到局部最优（受预算约束）
+    let (_, wrong, used) = greedy(weights, bias, rows, cols, features, expected, allowed);
+    steps += used;
+    if wrong < best_wrong {
+        best_wrong = wrong;
+        best.copy_from_slice(weights);
+    }
+
+    // 重启：从历史最优出发，随机翻转 8 个 trit，再走 ≤1 步贪心
+    for _ in 0..3 {
+        weights.copy_from_slice(&best);
+        for _ in 0..8 {
+            let row = (next(&mut rng) as usize) % rows;
+            let col = allowed[(next(&mut rng) as usize) % allowed.len()];
+            weights[row * cols + col] = match next(&mut rng) % 3 {
+                0 => -1.0,
+                1 => 0.0,
+                _ => 1.0,
+            };
+        }
+        let (_, wrong, used) =
+            greedy_one_step(weights, bias, rows, cols, features, expected, allowed);
+        steps += used;
+        if wrong < best_wrong {
+            best_wrong = wrong;
+            best.copy_from_slice(weights);
+        }
+    }
+    weights.copy_from_slice(&best);
+    (initial, best_wrong, steps)
+}
+
+/// 只走一步的贪心（退火用）。
+fn greedy_one_step(
+    weights: &mut [f32],
+    bias: &[f32],
+    rows: usize,
+    cols: usize,
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+    allowed: &[usize],
+) -> (usize, usize, usize) {
+    let current = total_wrong(weights, bias, rows, cols, features, expected);
+    let mut best: Option<(usize, usize, f32, usize)> = None;
+    for row in 0..rows {
+        for &col in allowed {
+            let original = weights[row * cols + col];
+            for to in [-1.0f32, 0.0, 1.0] {
+                if to == original {
+                    continue;
+                }
+                weights[row * cols + col] = to;
+                let wrong = total_wrong(weights, bias, rows, cols, features, expected);
+                weights[row * cols + col] = original;
+                if wrong < best.map_or(current, |entry| entry.3) {
+                    best = Some((row, col, to, wrong));
+                }
+            }
+        }
+    }
+    let Some((row, col, to, wrong)) = best else {
+        return (current, current, 0);
+    };
+    if wrong >= current {
+        return (current, current, 0);
+    }
+    weights[row * cols + col] = to;
+    (current, wrong, 1)
+}
+
+fn next(seed: &mut u64) -> u64 {
+    *seed = seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    *seed >> 33
+}
+
+/// 整行重算：用感知机在全部样本上直接训练该行的 384 个符号（不是逐格搜索）。
+fn train_rows(
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+    rows: usize,
+    cols: usize,
+    epochs: usize,
+) -> Vec<f32> {
+    let mut weights = vec![0.0f32; rows * cols];
+    for row in 0..rows {
+        let mut w = vec![0.0f64; cols];
+        for _ in 0..epochs {
+            let mut changed = false;
+            for (input, want) in features.iter().zip(expected) {
+                let target = f64::from(want[row].to_i8());
+                let score: f64 = w.iter().zip(input).map(|(a, b)| a * f64::from(*b)).sum();
+                let predicted = if score > 0.0 {
+                    1.0
+                } else if score < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                };
+                if predicted != target {
+                    for (slot, x) in w.iter_mut().zip(input) {
+                        *slot += target * f64::from(*x);
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for col in 0..cols {
+            weights[row * cols + col] = f32::from(sign(w[col]).to_i8());
+        }
+    }
+    weights
+}
+
+fn run_trained(
+    name: &str,
+    features: &[Vec<f32>],
+    expected: &[Vec<Trit>],
+    rows: usize,
+    cols: usize,
+) -> Run {
+    let mut weights = train_rows(features, expected, rows, cols, 20);
+    let bias = vec![0.0f32; rows];
+    let allowed: Vec<usize> = (0..cols).collect();
+    let (initial, final_, steps) = greedy(
+        &mut weights,
+        &bias,
+        rows,
+        cols,
+        features,
+        expected,
+        &allowed,
+    );
+    let trits: Vec<i8> = weights.iter().map(|&value| value as i8).collect();
+    Run {
+        name: name.to_string(),
+        rows,
+        cols_used: cols,
+        candidates: allowed.len() * rows * 2,
+        steps,
+        initial,
+        final_,
+        library_loss: library_loss(&trits, &bias, rows, cols, features, expected),
     }
 }
