@@ -1246,3 +1246,89 @@ fn program_reports_non_neutral_for_point_edits() {
     assert!(report.applied && !report.rolled_back);
     assert_ne!(report.changed_signature, report.before_signature);
 }
+
+// ===== 第十四批：三值可分预检 =====
+
+/// 61. 矛盾样本（同输入两种期望）→ 任何确定性网络都不可达。
+#[test]
+fn precheck_flags_contradictory_samples() {
+    let same = vec![Trit::Pos, Trit::Neg];
+    let oracle = Oracle::new(
+        vec![same.clone(), same],
+        vec![vec![Trit::Pos], vec![Trit::Neg]],
+    )
+    .expect("oracle");
+    let net = and_net(2);
+    assert_eq!(
+        trit_wspace::repair::reachable(&net, &oracle, 200_000),
+        trit_wspace::repair::Reachability::Unreachable
+    );
+}
+
+/// 62. 单层三值感知机表达不了 XOR —— 预检必须证明它不可达。
+#[test]
+fn precheck_rejects_single_layer_xor() {
+    let net = Net::new(vec![Layer::new(1, 2, &[1, 1], &[-1]).expect("layer")]).expect("net");
+    let oracle = Oracle::boolean(2, |bits| bits[0] ^ bits[1]).expect("oracle");
+    assert_eq!(
+        trit_wspace::repair::reachable(&net, &oracle, 200_000),
+        trit_wspace::repair::Reachability::Unreachable,
+        "XOR 线性不可分，单层无从表达"
+    );
+}
+
+/// 63. 单层 AND 可达（不能把可达目标误判成不可达）。
+#[test]
+fn precheck_accepts_single_layer_and() {
+    let net = and_net(2);
+    let oracle = and_oracle(2);
+    assert_eq!(
+        trit_wspace::repair::reachable(&net, &oracle, 200_000),
+        trit_wspace::repair::Reachability::Reachable
+    );
+}
+
+/// 64. 多层网络不做穷举判定 —— 返回 `Unknown`，让 repair 照常搜。
+#[test]
+fn precheck_unknown_for_multilayer() {
+    let net = two_layer();
+    let oracle = and_oracle(2);
+    assert_eq!(
+        trit_wspace::repair::reachable(&net, &oracle, 200_000),
+        trit_wspace::repair::Reachability::Unknown,
+        "多层参数空间不可穷举"
+    );
+}
+
+/// 65. 不可达目标：repair 直接返回 `None`（预检兜住，无需求索）。
+#[test]
+fn repair_returns_none_for_unreachable_single_layer_target() {
+    let net = and_net(2);
+    let oracle = Oracle::boolean(2, |bits| bits[0] ^ bits[1]).expect("oracle");
+    let options = RepairOptions::default();
+    assert!(repair(&net, &oracle, &options).expect("repair").is_none());
+}
+
+/// 66. 预检不得误杀：损坏的单层 AND 仍判可达，且 repair 真能修好。
+#[test]
+fn precheck_does_not_reject_repairable_net() {
+    let oracle = and_oracle(2);
+    let mut broken = and_net(2);
+    Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 0,
+        col: 0,
+        to: Trit::Neg,
+    }])
+    .apply(&mut broken)
+    .expect("break");
+    assert_eq!(
+        trit_wspace::repair::reachable(&broken, &oracle, 200_000),
+        trit_wspace::repair::Reachability::Reachable,
+        "预检不得把可修目标判死"
+    );
+    let found = repair(&broken, &oracle, &RepairOptions::default())
+        .expect("repair")
+        .expect("应能修好");
+    assert_eq!(found.after_loss, 0);
+}

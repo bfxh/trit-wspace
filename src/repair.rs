@@ -28,6 +28,9 @@ use energy::energy;
 
 mod softplus;
 
+mod precheck;
+pub use precheck::{Reachability, reachable};
+
 /// 修补结果（只在验证集完全正确时返回）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Repair {
@@ -65,6 +68,10 @@ pub fn repair(net: &Net, oracle: &Oracle, options: &RepairOptions) -> Result<Opt
         }));
     }
     if options.max_edits == 0 {
+        return Ok(None);
+    }
+    // 预检：能证明全参数空间不可达时直接返回，省掉注定失败的搜索。
+    if precheck::reachable(net, oracle, options.exhaustive_states) == Reachability::Unreachable {
         return Ok(None);
     }
 
