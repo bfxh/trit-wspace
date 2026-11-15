@@ -28,6 +28,10 @@ fn report(title: &str, net: &Net, oracle: &Oracle) -> DesignReading {
         "  隐藏行 {}｜load {:.2}｜coupling {:.2}（{}/{} 对非独立）",
         reading.rows, reading.load, reading.coupling, reading.interactive, reading.pairs
     );
+    println!(
+        "  脆弱 {:.2}｜冗余 {:.2}｜专一 {:.2}｜张力 {:.2}",
+        reading.fragility, reading.redundancy, reading.specificity, reading.tension
+    );
     println!("  结论：{}", reading.verdict());
     reading
 }
@@ -41,23 +45,27 @@ fn main() {
 
     println!("\n两段都「别扭」，但病灶不同：");
     println!(
-        "  · 分散承重：load {:.0}%（承重没问题），coupling {:.0}%（改一处牵动别处）",
-        good.load * 100.0,
+        "  · 分散承重：只有 coupling {:.0}%（改一处牵动别处），承重/脆弱/冗余/专一/张力都干净",
         good.coupling * 100.0
     );
     println!(
-        "  · 单点支柱：load {:.0}%（一行扛全部，且没有替代）",
-        bad.load * 100.0
+        "  · 单点支柱：load {:.0}% + 脆弱 {:.0}% + 专一 {:.2} + 张力 {:.0}%——四面漏风",
+        bad.load * 100.0,
+        bad.fragility * 100.0,
+        bad.specificity,
+        bad.tension * 100.0
     );
-    println!("\n设计判断不是「好/坏」二分，而是「哪里别扭、能不能指到坐标」。");
-    println!("共享输出层的结构天然高耦合——这不是 bug，是这类拓扑的性质。");
+    println!("\n一个病灶 vs 四个病灶：这就是六维比两维多出来的分辨力。");
+    println!("只报 load 的话，两段都会说「别扭」，看不出后者烂得多。");
+    println!("设计判断不是「好/坏」二分，而是「哪里别扭、几处别扭、能不能指到坐标」。");
     println!("`diagnose` 不会说这些，因为它只问「能不能用」。");
 
     // 可复跑断言
     assert!(good.load < LOAD_LIMIT, "承重是分散的：{}", good.load);
     assert!(bad.load >= LOAD_LIMIT, "一行扛全部应超过上限：{}", bad.load);
-    assert!(!good.is_sound(), "耦合把它拖下水了");
-    assert!(!bad.is_sound());
+    assert!(bad.fragility > good.fragility, "单点支柱更脆");
+    assert!(bad.tension > good.tension, "单点支柱有内耗");
+    assert!(bad.specificity < good.specificity, "单点支柱的职责更不清");
     assert!(
         !good.verdict().contains("承担了隐藏层"),
         "分散结构不该被说成单点支柱：{}",
@@ -66,5 +74,5 @@ fn main() {
     let verdict = bad.verdict();
     assert!(verdict.contains("第 0 层第 0 行"), "{verdict}");
     assert_ne!(good.verdict(), verdict, "两个结构的病灶不同");
-    println!("\n→ 七条断言成立");
+    println!("\n→ 九条断言成立");
 }

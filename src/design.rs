@@ -1,46 +1,66 @@
-//! 设计感（最小版）：耦合 + 承重集中。
+//! 设计感：耦合 / 承重集中 / 脆弱 / 冗余 / 专一 / 张力。
 //!
 //! 回答的是「这个结构设计得好不好」，**不是**「能不能用」——后者是
 //! [`crate::diagnose`] 的事。一个 100% 正确的网络完全可能是烂设计：某一行独自扛着
-//! 绝大部分行为（单点支柱），或者改任何一处都会牵动别处（耦合地狱）。
-//! `diagnose` 对这两种一律说 `exact = true, 没问题`，这里说的恰恰是这些。
+//! 绝大部分行为、一半样本碰一下就翻、三成参数是摆设、两条编辑互相抵消。
 //!
-//! ## 只有两维，先验证判据站得住
+//! ## 六个维度与原料
 //!
-//! 完整设计有六维（耦合 / 承重集中 / 脆弱 / 冗余 / 专一 / 张力，见
-//! `docs/DESIGN-SENSE.md`）。这里只做前两维，理由是它们**原料现成、一次调用出读数**，
-//! 足以先回答一个问题：这套判据能不能把「好设计」和「单点支柱」区分开。
+//! | 维度 | 怎么算 | 原料 |
+//! |---|---|---|
+//! | 耦合 `coupling` | 成对编辑交互项非零的比例 | [`crate::interference`] |
+//! | 承重集中 `load` | `max(changed_i) / Σ changed_i` | [`crate::probe`] |
+//! | 脆弱 `fragility` | 「改一位就翻」的样本比例 | [`crate::perturb`] |
+//! | 冗余 `redundancy` | 改了没区别的参数比例 | [`crate::attribution`] |
+//! | 专一 `specificity` | `lost / changed` 的平均 | [`crate::attribution`] |
+//! | 张力 `tension` | 交互项为负（互相抵消）的对数比例 | [`crate::interference`] |
 //!
 //! ## 只统计隐藏层
 //!
 //! 输出层结构固定（单输出网络只有一行），清零它必然全崩，所以它承重是**结构决定的**，
 //! 不是设计选择。把输出层算进「承重集中」会让每个网络都被判成单点支柱。
 //!
-//! ## 两个读数都是「抽样后的」
+//! ## 所有读数都是抽样后的
 //!
-//! - 承重的分母是**探过的隐藏行**的 `changed` 之和（`probe_budget` 可能抽样）；
-//! - 耦合只在**承重行上的部分参数**之间测，不是全参数两两测。
+//! 承重的分母是**探过的隐藏行**；耦合与张力只在**承重行上的部分参数**之间测；冗余与
+//! 专一只看**扫过的那批参数**。所以读数带 `sampled` 标记，只在同一判据内可比。
 //!
-//! 所以读数带 `sampled` 标记，且只在同一判据内可比。
+//! ## 判据阈值是我们的取舍
+//!
+//! `LOAD_LIMIT` / `COUPLING_LIMIT` / `FRAGILITY_LIMIT` / `REDUNDANCY_LIMIT` /
+//! `SPECIFICITY_FLOOR` 都是**人给的先验**，不是文献结论（见 `docs/DESIGN-SENSE.md` §3）。
+//! 改一个数就换一种「性格」，测试 `defaults_are_pinned` 会立刻报警。
 //!
 //! 边界：能指出「结构上的问题」，判断不了「美」。目的本身（`Oracle`）是外面给的，
 //! 判据错了，结构再好也是对准了错误的目标。
 
+use crate::attribution::{AttributeOptions, Attribution, EditMode, ParamRef, attribute};
 use crate::edit::Edit;
 use crate::error::Result;
 use crate::interference::analyze_interference;
 use crate::net::Net;
 use crate::oracle::Oracle;
+use crate::perturb::{PerturbMode, perturb};
 use crate::probe::{RowImpact, probe_rows_adaptive};
 use crate::trit::Trit;
 
 /// 承重集中的上限；超过即「单点支柱」。
-///
-/// 这是**我们的取舍**，不是文献结论（见 `docs/DESIGN-SENSE.md` §3）。
 pub const LOAD_LIMIT: f64 = 0.5;
 
 /// 耦合的上限；超过即「改动不可分离」。
 pub const COUPLING_LIMIT: f64 = 0.3;
+
+/// 脆弱的上限；超过即「没有裕量」。
+pub const FRAGILITY_LIMIT: f64 = 0.2;
+
+/// 冗余的上限；超过即「结构比它需要的大」。
+pub const REDUNDANCY_LIMIT: f64 = 0.3;
+
+/// 专一的下限；低于即「职责不清」。
+pub const SPECIFICITY_FLOOR: f64 = 0.8;
+
+/// 诊断里最多列出几个坐标——够定位就行，不必把所有反例都倒出来。
+pub const SAMPLE_LIMIT: usize = 4;
 
 /// 最重的那一行。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,32 +82,59 @@ pub struct DesignReading {
     pub coupling: f64,
     /// 承重集中：最重的隐藏行占了多少（0..=1）。
     pub load: f64,
+    /// 脆弱：改一位就翻的样本比例（0..=1）。
+    pub fragility: f64,
+    /// 冗余：改了没区别的参数比例（0..=1）。
+    pub redundancy: f64,
+    /// 专一：`lost / changed` 的平均（0..=1）。
+    pub specificity: f64,
+    /// 张力：交互项为负的对数比例（0..=1）。
+    pub tension: f64,
     /// 参与耦合分析的编辑对数。
     pub pairs: usize,
     /// 其中交互项非零的对数。
     pub interactive: usize,
     /// 参与评估的隐藏行数。
     pub rows: usize,
+    /// 实际扫描的参数数（冗余与专一的分母）。
+    pub params: usize,
     /// 探针是否因预算做了抽样。
     pub sampled: bool,
     /// 最重的隐藏行（没有承重时是 `None`）。
     pub heaviest: Option<Heaviest>,
+    /// 最脆的几个样本号。
+    pub fragile: Vec<usize>,
+    /// 几个纯冗余的参数坐标。
+    pub redundant: Vec<ParamRef>,
+    /// 专一性最差的那个参数。
+    pub loosest: Option<ParamRef>,
+    /// 互相抵消的编辑对（最多两对，够指认）。
+    pub conflicts: Vec<(ParamRef, ParamRef)>,
 }
 
 impl DesignReading {
-    /// 两条判据是否都过。
+    /// 六条判据是否都过。
     #[must_use]
     pub fn is_sound(&self) -> bool {
-        self.load < LOAD_LIMIT && self.coupling < COUPLING_LIMIT
+        self.load < LOAD_LIMIT
+            && self.coupling < COUPLING_LIMIT
+            && self.fragility < FRAGILITY_LIMIT
+            && self.redundancy < REDUNDANCY_LIMIT
+            && self.specificity >= SPECIFICITY_FLOOR
+            && self.tension == 0.0
     }
 
     /// 一句话诊断——**必须指到坐标**，否则就是拍脑袋打分。
+    ///
+    /// 多个病灶同时存在时，按「后果严重度」只报第一个：单点支柱 > 内耗 > 玻璃 >
+    /// 摆设 > 纠缠 > 职责不清。
     #[must_use]
     pub fn verdict(&self) -> String {
         if self.is_sound() {
             return format!(
-                "这个结构我看不出毛病：承重分散（load {:.2}）、改动可分离（coupling {:.2}）",
-                self.load, self.coupling
+                "这个结构我看不出毛病：承重分散（load {:.2}）、改动可分离（coupling {:.2}）、\
+                 有裕量（fragility {:.2}）、无摆设（redundancy {:.2}）、职责清楚（specificity {:.2}）、无内耗",
+                self.load, self.coupling, self.fragility, self.redundancy, self.specificity
             );
         }
         if let Some(heaviest) = self.heaviest.filter(|_| self.load >= LOAD_LIMIT) {
@@ -99,10 +146,41 @@ impl DesignReading {
                 heaviest.changed
             );
         }
+        if self.tension > 0.0 {
+            let detail = self
+                .conflicts
+                .first()
+                .map(|(left, right)| format!("；例如 {left:?} 与 {right:?}"))
+                .unwrap_or_default();
+            return format!(
+                "别扭：{:.0}% 的编辑对互相抵消（修一处要由另一处来付）{detail}",
+                self.tension * 100.0
+            );
+        }
+        if self.fragility >= FRAGILITY_LIMIT {
+            return format!(
+                "别扭：{:.0}% 的样本「改一位就翻」（例如 {:?}），这结构没有裕量",
+                self.fragility * 100.0,
+                self.fragile
+            );
+        }
+        if self.redundancy >= REDUNDANCY_LIMIT {
+            return format!(
+                "别扭：{:.0}% 的参数删了没区别（例如 {:?}），结构比它需要的大",
+                self.redundancy * 100.0,
+                self.redundant
+            );
+        }
+        if self.coupling >= COUPLING_LIMIT {
+            return format!(
+                "别扭：{:.0}% 的编辑对不是独立的（coupling {:.2}），改一处会牵动别处",
+                self.coupling * 100.0,
+                self.coupling
+            );
+        }
         format!(
-            "别扭：{:.0}% 的编辑对不是独立的（coupling {:.2}），改一处会牵动别处",
-            self.coupling * 100.0,
-            self.coupling
+            "别扭：职责不清（specificity {:.2} < {:.2}），例如 {:?} 只会搅动无关样本",
+            self.specificity, SPECIFICITY_FLOOR, self.loosest
         )
     }
 }
@@ -112,10 +190,12 @@ impl DesignReading {
 pub struct DesignOptions {
     /// 行探针预算（探多少行）。
     pub probe_budget: usize,
-    /// 最多取多少条编辑做耦合分析。
+    /// 最多取多少条编辑做耦合 / 张力分析。
     pub pair_budget: usize,
     /// 每条承重行取几个参数。
     pub per_row: usize,
+    /// 参数归属最多扫多少个参数（0 = 全部）。
+    pub scan_params: usize,
 }
 
 impl Default for DesignOptions {
@@ -124,6 +204,7 @@ impl Default for DesignOptions {
             probe_budget: 64,
             pair_budget: 6,
             per_row: 2,
+            scan_params: 256,
         }
     }
 }
@@ -158,22 +239,100 @@ pub fn design(net: &Net, oracle: &Oracle, options: &DesignOptions) -> Result<Des
         });
     let load = heaviest.map_or(0.0, |heaviest| heaviest.share);
 
+    // 耦合与张力共用一次成对扫描。
     let edits = probe_edits(net, &hidden, options.per_row, options.pair_budget);
-    let (pairs, interactive, coupling) = coupling_of(net, oracle, &edits)?;
+    let pairing = coupling_and_tension(net, oracle, &edits)?;
+
+    // 脆弱：逐样本、逐输入位翻转。
+    let perturbed = perturb(net, oracle, PerturbMode::Flip)?;
+    let fragile: Vec<usize> = perturbed
+        .per_sample
+        .iter()
+        .filter(|sample| sample.flips > 0)
+        .map(|sample| sample.sample)
+        .take(SAMPLE_LIMIT)
+        .collect();
+    let fragility = if perturbed.samples == 0 {
+        0.0
+    } else {
+        let count = perturbed
+            .per_sample
+            .iter()
+            .filter(|sample| sample.flips > 0)
+            .count();
+        count as f64 / perturbed.samples as f64
+    };
+
+    // 冗余与专一：共用一次参数归属扫描。
+    let attributed = attribute(
+        net,
+        oracle,
+        &AttributeOptions {
+            mode: EditMode::Flip,
+            max_params: options.scan_params,
+            top: options.scan_params,
+            ..AttributeOptions::default()
+        },
+    )?;
+    let redundant: Vec<ParamRef> = attributed
+        .top
+        .iter()
+        .filter(|row| row.lost.is_empty() && row.changed.is_empty())
+        .map(|row| row.param)
+        .take(SAMPLE_LIMIT)
+        .collect();
+    let redundancy = if attributed.params == 0 {
+        0.0
+    } else {
+        let count = attributed
+            .top
+            .iter()
+            .filter(|row| row.lost.is_empty() && row.changed.is_empty())
+            .count();
+        count as f64 / attributed.params as f64
+    };
+    let scored: Vec<&Attribution> = attributed
+        .top
+        .iter()
+        .filter(|row| !row.changed.is_empty())
+        .collect();
+    let specificity = if scored.is_empty() {
+        1.0
+    } else {
+        scored.iter().map(|row| row.specificity).sum::<f64>() / scored.len() as f64
+    };
+    let loosest = scored
+        .iter()
+        .min_by(|left, right| left.specificity.total_cmp(&right.specificity))
+        .map(|row| row.param);
 
     Ok(DesignReading {
-        coupling,
+        coupling: pairing.coupling,
         load,
-        pairs,
-        interactive,
+        fragility,
+        redundancy,
+        specificity,
+        tension: pairing.tension,
+        pairs: pairing.pairs,
+        interactive: pairing.interactive,
         rows: hidden.len(),
+        params: attributed.params,
         sampled: report.sampled,
         heaviest,
+        fragile,
+        redundant,
+        loosest,
+        conflicts: pairing.conflicts,
     })
 }
 
-/// 在承重行上取若干参数，逐个翻转，作为耦合分析的编辑集。
-fn probe_edits(net: &Net, rows: &[&RowImpact], per_row: usize, limit: usize) -> Vec<Edit> {
+/// 在承重行上取若干参数，逐个翻转，作为耦合 / 张力分析的编辑集。
+fn probe_edits(
+    net: &Net,
+    rows: &[&RowImpact],
+    per_row: usize,
+    limit: usize,
+) -> Vec<(ParamRef, Edit)> {
     let mut edits = Vec::new();
     for impact in rows {
         if edits.len() >= limit {
@@ -189,40 +348,75 @@ fn probe_edits(net: &Net, rows: &[&RowImpact], per_row: usize, limit: usize) -> 
             if edits.len() >= limit {
                 break;
             }
-            edits.push(Edit::SetTrit {
-                layer: impact.layer,
-                row: impact.row,
-                col,
-                to: flip(*trit),
-            });
+            edits.push((
+                ParamRef {
+                    layer: impact.layer,
+                    row: impact.row,
+                    col: Some(col),
+                },
+                Edit::SetTrit {
+                    layer: impact.layer,
+                    row: impact.row,
+                    col,
+                    to: flip(*trit),
+                },
+            ));
         }
     }
     edits
 }
 
-/// 成对实测交互项，返回 `(对数, 非零对数, 耦合比例)`。
-fn coupling_of(net: &Net, oracle: &Oracle, edits: &[Edit]) -> Result<(usize, usize, f64)> {
+/// 成对实测的结果：耦合与张力共用一次扫描。
+#[derive(Default)]
+struct Pairing {
+    pairs: usize,
+    interactive: usize,
+    coupling: f64,
+    tension: f64,
+    conflicts: Vec<(ParamRef, ParamRef)>,
+}
+
+/// 成对实测交互项。
+fn coupling_and_tension(net: &Net, oracle: &Oracle, edits: &[(ParamRef, Edit)]) -> Result<Pairing> {
     if edits.len() < 2 {
-        return Ok((0, 0, 0.0));
+        return Ok(Pairing::default());
     }
-    let report = analyze_interference(net, oracle, edits)?;
+    let list: Vec<Edit> = edits.iter().map(|(_, edit)| edit.clone()).collect();
+    let report = analyze_interference(net, oracle, &list)?;
     let count = report.matrix.len();
     let mut pairs = 0usize;
     let mut interactive = 0usize;
+    let mut negatives = 0usize;
+    let mut conflicts = Vec::new();
     for left in 0..count {
         for right in (left + 1)..count {
             pairs += 1;
-            if report.matrix[left][right] != 0 {
+            let value = report.matrix[left][right];
+            if value != 0 {
                 interactive += 1;
+            }
+            if value < 0 {
+                negatives += 1;
+                if conflicts.len() < 2 {
+                    conflicts.push((edits[left].0, edits[right].0));
+                }
             }
         }
     }
-    let coupling = if pairs == 0 {
-        0.0
-    } else {
-        interactive as f64 / pairs as f64
+    let ratio = |count: usize| {
+        if pairs == 0 {
+            0.0
+        } else {
+            count as f64 / pairs as f64
+        }
     };
-    Ok((pairs, interactive, coupling))
+    Ok(Pairing {
+        pairs,
+        interactive,
+        coupling: ratio(interactive),
+        tension: ratio(negatives),
+        conflicts,
+    })
 }
 
 /// 三值翻转：保证改后与改前不同。

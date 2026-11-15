@@ -3,7 +3,10 @@
 //! 用 `Oracle::sampled_behavior` 拿网络自身行为当判据——这样**不关心网络对不对**，
 //! 只关心结构好不好，正是设计判断要问的问题。
 
-use trit_wspace::design::{COUPLING_LIMIT, DesignOptions, DesignReading, LOAD_LIMIT, design};
+use trit_wspace::design::{
+    COUPLING_LIMIT, DesignOptions, DesignReading, FRAGILITY_LIMIT, LOAD_LIMIT, REDUNDANCY_LIMIT,
+    SPECIFICITY_FLOOR, design,
+};
 use trit_wspace::net::{Layer, Net};
 use trit_wspace::oracle::Oracle;
 
@@ -98,46 +101,71 @@ fn single_layer_has_no_hidden_rows() {
     assert_eq!(reading.rows, 0, "没有隐藏层可评估");
     assert_eq!(reading.load, 0.0);
     assert!(reading.heaviest.is_none());
+    // 承重无定义，但脆弱/冗余/专一/张力照常可测——只是不许因此编一个「承重」结论
     assert!(
-        reading.verdict().contains("看不出毛病"),
-        "没有可判的东西时不要编一个结论：{}",
+        !reading.verdict().contains("承担了隐藏层"),
+        "没有隐藏层时不该编造单点支柱：{}",
         reading.verdict()
     );
 }
 
-/// 6. `is_sound` 同时受两条判据约束——单独满足一条不算过。
+/// 6. `is_sound` 受六条判据共同约束——任何一条单独越界都要判死。
 #[test]
-fn is_sound_respects_both_limits() {
+fn is_sound_respects_every_limit() {
     let base = DesignReading {
         coupling: 0.0,
         load: 0.0,
+        fragility: 0.0,
+        redundancy: 0.0,
+        specificity: 1.0,
+        tension: 0.0,
         pairs: 10,
         interactive: 0,
         rows: 4,
+        params: 20,
         sampled: false,
         heaviest: None,
+        fragile: Vec::new(),
+        redundant: Vec::new(),
+        loosest: None,
+        conflicts: Vec::new(),
     };
     assert!(base.is_sound());
-    assert!(
-        !DesignReading {
+    for broken in [
+        DesignReading {
             load: LOAD_LIMIT,
             ..base.clone()
-        }
-        .is_sound(),
-        "承重刚好到上限就不算过"
-    );
-    assert!(
-        !DesignReading {
+        },
+        DesignReading {
             coupling: COUPLING_LIMIT,
             ..base.clone()
-        }
-        .is_sound(),
-        "耦合刚好到上限就不算过"
-    );
+        },
+        DesignReading {
+            fragility: FRAGILITY_LIMIT,
+            ..base.clone()
+        },
+        DesignReading {
+            redundancy: REDUNDANCY_LIMIT,
+            ..base.clone()
+        },
+        DesignReading {
+            specificity: SPECIFICITY_FLOOR - 0.01,
+            ..base.clone()
+        },
+        DesignReading {
+            tension: 0.1,
+            ..base.clone()
+        },
+    ] {
+        assert!(!broken.is_sound(), "这一条越界没被判死：{broken:?}");
+    }
     assert!(
         DesignReading {
             load: LOAD_LIMIT - 0.01,
             coupling: COUPLING_LIMIT - 0.01,
+            fragility: FRAGILITY_LIMIT - 0.01,
+            redundancy: REDUNDANCY_LIMIT - 0.01,
+            specificity: SPECIFICITY_FLOOR,
             ..base
         }
         .is_sound()
@@ -159,8 +187,12 @@ fn defaults_are_pinned() {
     assert_eq!(options.probe_budget, 64);
     assert_eq!(options.pair_budget, 6);
     assert_eq!(options.per_row, 2);
+    assert_eq!(options.scan_params, 256);
     assert!((LOAD_LIMIT - 0.5).abs() < 1e-9);
     assert!((COUPLING_LIMIT - 0.3).abs() < 1e-9);
+    assert!((FRAGILITY_LIMIT - 0.2).abs() < 1e-9);
+    assert!((REDUNDANCY_LIMIT - 0.3).abs() < 1e-9);
+    assert!((SPECIFICITY_FLOOR - 0.8).abs() < 1e-9);
 }
 
 /// 9. 耦合读数自洽：非零对数不会超过总对数，比例落在 0..=1。
