@@ -94,29 +94,32 @@ fn main() {
         None => println!("Grouped 编码 repair_pairs：成对编辑也无解"),
     }
 
-    // 多步 trace 的承重转换图谱
-    let sequences = all_sequences(3);
-    let baseline = machine.trace_behavior(0, &sequences);
-    let mut load_bearing = 0usize;
-    let mut inert = Vec::new();
-    for state in 0..STATES {
-        for input in 0..INPUTS {
-            let mut tampered = machine.clone();
-            tampered.next[state][input] = (machine.step(state, input) + 1) % STATES;
-            if tampered.trace_behavior(0, &sequences) != baseline {
-                load_bearing += 1;
-            } else {
-                inert.push((state, input));
+    // 多步 trace 的承重转换图谱：长度 3 vs 4
+    // 预测：长度加到 4 后，状态 3（出货）的转换应该从「非承重」变成「承重」
+    for len in [3usize, 4] {
+        let sequences = all_sequences(len);
+        let baseline = machine.trace_behavior(0, &sequences);
+        let mut load_bearing = 0usize;
+        let mut inert = Vec::new();
+        for state in 0..STATES {
+            for input in 0..INPUTS {
+                let mut tampered = machine.clone();
+                tampered.next[state][input] = (machine.step(state, input) + 1) % STATES;
+                if tampered.trace_behavior(0, &sequences) != baseline {
+                    load_bearing += 1;
+                } else {
+                    inert.push((state, input));
+                }
             }
         }
-    }
-    println!(
-        "\n=== 多步 trace 承重图谱（长度 3，{} 条序列）===",
-        sequences.len()
-    );
-    println!("承重转换 {load_bearing}/{}", STATES * INPUTS);
-    for (state, input) in &inert {
-        println!("  非承重：状态 {state} + 输入 {input}（改它不改变任何 trace）");
+        println!(
+            "\n=== 多步 trace 承重图谱（长度 {len}，{} 条序列）===",
+            sequences.len()
+        );
+        println!("承重转换 {load_bearing}/{}", STATES * INPUTS);
+        for (state, input) in &inert {
+            println!("  非承重：状态 {state} + 输入 {input}");
+        }
     }
 
     // 规模增长：5 / 8 / 10 状态，破坏 1 条转换，看 repair 的 evaluated 怎么涨
