@@ -4,9 +4,10 @@
 //! 改一条转换就是一条，`repair` 必须找到对应的那些 trit 才能修回。
 
 use trit_wspace::Trit;
+use trit_wspace::grouped::GroupedLayer;
 use trit_wspace::grouped_repair;
 use trit_wspace::repair::{RepairOptions, repair};
-use trit_wspace::state_machine::{ALPHABET, INPUTS, Machine, STATES};
+use trit_wspace::state_machine::{ALPHABET, INPUTS, Machine, STATES, all_sequences};
 
 fn main() {
     let machine = Machine::vending();
@@ -73,4 +74,94 @@ fn main() {
             "\nGrouped 编码 repair_single：单编辑无解——因为需要同时改两个 trit，\n  这正是「无冗余」的另一面：没有单点等价解可借"
         ),
     }
+
+    // 成对编辑：单点无解时，主动搜两条编辑的组合
+    match repair_pairs(&broken_grouped, &oracle).expect("repair_pairs") {
+        Some((first, second)) => println!(
+            "Grouped 编码 repair_pairs：2 条编辑（({},{} {:?}→{:?}) + ({},{} {:?}→{:?})）",
+            first.row,
+            first.col,
+            first.from,
+            first.to,
+            second.row,
+            second.col,
+            second.from,
+            second.to
+        ),
+        None => println!("Grouped 编码 repair_pairs：成对编辑也无解"),
+    }
+
+    // 多步 trace 的承重转换图谱
+    let sequences = all_sequences(3);
+    let baseline = machine.trace_behavior(0, &sequences);
+    let mut load_bearing = 0usize;
+    let mut inert = Vec::new();
+    for state in 0..STATES {
+        for input in 0..INPUTS {
+            let mut tampered = machine.clone();
+            tampered.next[state][input] = (machine.step(state, input) + 1) % STATES;
+            if tampered.trace_behavior(0, &sequences) != baseline {
+                load_bearing += 1;
+            } else {
+                inert.push((state, input));
+            }
+        }
+    }
+    println!(
+        "\n=== 多步 trace 承重图谱（长度 3，{} 条序列）===",
+        sequences.len()
+    );
+    println!("承重转换 {load_bearing}/{}", STATES * INPUTS);
+    for (state, input) in &inert {
+        println!("  非承重：状态 {state} + 输入 {input}（改它不改变任何 trace）");
+    }
+}
+
+/// 成对编辑：枚举两条编辑的组合，找第一个让 `loss == 0` 的。
+///
+/// `grouped_repair::repair_single` 只找单点，而状态机修复常常需要 2 条
+/// （改一条转换 = 旧目标 `Pos→Neg` + 新目标 `Neg→Pos`）。
+fn repair_pairs(
+    layer: &GroupedLayer,
+    oracle: &trit_wspace::oracle::Oracle,
+) -> trit_wspace::Result<Option<(grouped_repair::TritEdit, grouped_repair::TritEdit)>> {
+    let rows = layer.rows();
+    let cols = layer.cols();
+    let mut edits = Vec::new();
+    for row in 0..rows {
+        for col in 0..cols {
+            let from = layer.trit(row, col).expect("row/col 在范围内");
+            for to in [Trit::Neg, Trit::Zero, Trit::Pos] {
+                if to != from {
+                    edits.push(grouped_repair::TritEdit { row, col, from, to });
+                }
+            }
+        }
+    }
+    for (index, first) in edits.iter().enumerate() {
+        for second in &edits[index + 1..] {
+            if first.row == second.row && first.col == second.col {
+                continue;
+            }
+            let step1 = grouped_repair::apply(layer, first)?;
+            let step2 = grouped_repair::apply(&step1, second)?;
+            if grouped_repair::loss(&step2, oracle)? == 0.0 {
+                return Ok(Some((
+                    grouped_repair::TritEdit {
+                        row: first.row,
+                        col: first.col,
+                        from: first.from,
+                        to: first.to,
+                    },
+                    grouped_repair::TritEdit {
+                        row: second.row,
+                        col: second.col,
+                        from: second.from,
+                        to: second.to,
+                    },
+                )));
+            }
+        }
+    }
+    Ok(None)
 }

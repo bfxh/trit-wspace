@@ -15,7 +15,7 @@
 use crate::error::{Error, Result};
 use crate::grouped::GroupedLayer;
 use crate::net::{Layer, Net};
-use crate::oracle::Oracle;
+use crate::oracle::{Behavior, Oracle};
 use crate::trit::Trit;
 
 /// 状态数。
@@ -66,6 +66,24 @@ impl Machine {
             states.push(current);
         }
         states
+    }
+
+    /// 多步 trace 编码成 [`Behavior`]：每条输入序列 → 状态序列（每个状态 `one_hot`）。
+    ///
+    /// 这是「整段对话行为」的载体：`Program::require_after` 那种后置条件可以直接
+    /// 用它表达「改了参数但所有 trace 不变」。
+    #[must_use]
+    pub fn trace_behavior(&self, start: usize, sequences: &[Vec<usize>]) -> Behavior {
+        let outputs = sequences
+            .iter()
+            .map(|sequence| {
+                self.trace(start, sequence)
+                    .iter()
+                    .flat_map(|state| one_hot(*state))
+                    .collect::<Vec<Trit>>()
+            })
+            .collect();
+        Behavior::from_outputs(outputs)
     }
 
     /// 编码成三值矩阵：`trits[next * ALPHABET + (state * INPUTS + input)]`。
