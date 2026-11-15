@@ -1127,3 +1127,122 @@ fn wsp4_auto_decode_recognizes_each_format() {
         assert_eq!(back, net, "format={format} 应被自动识别");
     }
 }
+
+// ===== 第十三批：scale-only 短路（行为等价快速通道）=====
+
+/// 57. `is_behavior_neutral` 只对「全是 SetScale」或空补丁为真。
+#[test]
+fn behavior_neutral_patch_detection() {
+    assert!(
+        Patch::new(Vec::new()).is_behavior_neutral(),
+        "空补丁行为中立"
+    );
+    assert!(
+        Patch::new(vec![Edit::SetScale {
+            layer: 0,
+            row: 0,
+            to: 2.0,
+        }])
+        .is_behavior_neutral(),
+        "只改 scale 行为中立"
+    );
+    assert!(
+        !Patch::new(vec![
+            Edit::SetScale {
+                layer: 0,
+                row: 0,
+                to: 2.0,
+            },
+            Edit::SetTrit {
+                layer: 0,
+                row: 0,
+                col: 0,
+                to: Trit::Neg,
+            },
+        ])
+        .is_behavior_neutral(),
+        "混入 trit 编辑就不再中立"
+    );
+    assert!(
+        !Patch::new(vec![Edit::NegateRow { layer: 0, row: 0 }]).is_behavior_neutral(),
+        "行取反会改行为"
+    );
+}
+
+/// 58. 短路的结果必须与「真去重算」逐位一致——这是快速通道的正确性判据。
+#[test]
+fn program_scale_only_short_circuit_matches_direct_behavior() {
+    let net = and_net(2);
+    let oracle = and_oracle(2);
+    let program = Program::new(
+        "rescale",
+        Patch::new(vec![Edit::SetScale {
+            layer: 0,
+            row: 0,
+            to: 2.5,
+        }]),
+    )
+    .require_before(Behavior::of(&net, &oracle).expect("behavior"));
+    let mut work = net.clone();
+    let report = program.run(&mut work, &oracle).expect("run");
+    assert!(report.behavior_neutral, "只改 scale 应走短路");
+    assert!(report.applied && !report.rolled_back && report.after_ok);
+    assert_eq!(report.changed_signature, report.before_signature);
+    let direct = Behavior::of(&work, &oracle).expect("behavior");
+    assert_eq!(
+        report.changed_signature,
+        direct.signature(),
+        "短路报告必须等于真实重算"
+    );
+    assert_eq!(report.before_signature, direct.signature(), "行为确实没变");
+    assert_eq!(work.layer(0).expect("layer").scale(0), Some(2.5));
+}
+
+/// 59. scale-only + 后置不满足 → 回滚，scale 与指纹都回到起点。
+#[test]
+fn program_scale_only_rolls_back_when_postcondition_fails() {
+    let net = and_net(2);
+    let oracle = and_oracle(2);
+    let different = Behavior::from_outputs(vec![vec![Trit::Zero]; oracle.len()]);
+    let program = Program::new(
+        "rescale",
+        Patch::new(vec![Edit::SetScale {
+            layer: 0,
+            row: 0,
+            to: 2.5,
+        }]),
+    )
+    .require_after(different);
+    let mut work = net.clone();
+    let report = program.run(&mut work, &oracle).expect("run");
+    assert!(report.behavior_neutral);
+    assert!(report.applied && report.rolled_back && !report.after_ok);
+    assert_eq!(report.final_signature, report.before_signature);
+    assert_eq!(
+        work.layer(0).expect("layer").scale(0),
+        Some(1.0),
+        "回滚应还原 scale"
+    );
+    assert_eq!(checksum(&work), checksum(&net), "回滚逐位还原");
+}
+
+/// 60. 对照：逐点编辑不走短路，报告里 `behavior_neutral == false`。
+#[test]
+fn program_reports_non_neutral_for_point_edits() {
+    let net = and_net(2);
+    let oracle = and_oracle(2);
+    let program = Program::new(
+        "edit",
+        Patch::new(vec![Edit::SetTrit {
+            layer: 0,
+            row: 0,
+            col: 0,
+            to: Trit::Neg,
+        }]),
+    );
+    let mut work = net.clone();
+    let report = program.run(&mut work, &oracle).expect("run");
+    assert!(!report.behavior_neutral);
+    assert!(report.applied && !report.rolled_back);
+    assert_ne!(report.changed_signature, report.before_signature);
+}

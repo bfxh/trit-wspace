@@ -37,6 +37,8 @@ pub struct Report {
     pub changed_signature: u64,
     /// 最终行为指纹（回滚后等于 `before_signature`）。
     pub final_signature: u64,
+    /// 补丁是否行为中立（只含 scale 编辑）——为真时跳过了应用后的行为重算。
+    pub behavior_neutral: bool,
     /// 声明的改动量。
     pub cost: Cost,
 }
@@ -96,6 +98,7 @@ impl Program {
         let before = Behavior::of(net, oracle)?;
         let before_signature = before.signature();
         let before_ok = self.before.as_ref().is_none_or(|want| want == &before);
+        let behavior_neutral = self.patch.is_behavior_neutral();
         let cost = self.patch.cost(net);
         if !before_ok {
             return Ok(Report {
@@ -107,18 +110,31 @@ impl Program {
                 before_signature,
                 changed_signature: before_signature,
                 final_signature: before_signature,
+                behavior_neutral,
                 cost,
             });
         }
 
         let journal = self.patch.apply(net)?;
-        let changed = Behavior::of(net, oracle)?;
-        let changed_signature = changed.signature();
-        let after_ok = self.after.as_ref().is_none_or(|want| want == &changed);
+        // 行为中立的补丁（只改 scale）不必重算：三值前向不读 scale，
+        // 应用后的行为与 `before` 逐样本相同，省掉一次全验证集前向。
+        let changed = if behavior_neutral {
+            None
+        } else {
+            Some(Behavior::of(net, oracle)?)
+        };
+        let observed = changed.as_ref().unwrap_or(&before);
+        let changed_signature = observed.signature();
+        let after_ok = self.after.as_ref().is_none_or(|want| want == observed);
         let mut final_signature = changed_signature;
         if !after_ok {
             journal.undo(net);
-            final_signature = Behavior::of(net, oracle)?.signature();
+            // 回滚是逐位精确的（`Journal` 保证），行为必然回到 `before`。
+            final_signature = if behavior_neutral {
+                before_signature
+            } else {
+                Behavior::of(net, oracle)?.signature()
+            };
         }
         Ok(Report {
             name: self.name.clone(),
@@ -129,6 +145,7 @@ impl Program {
             before_signature,
             changed_signature,
             final_signature,
+            behavior_neutral,
             cost,
         })
     }

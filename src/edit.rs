@@ -247,6 +247,17 @@ impl Patch {
         cost
     }
 
+    /// 补丁是否**行为中立**：只含 `SetScale`（空补丁也算）。
+    ///
+    /// 三值前向 [`Net::forward`] 不读 scale，所以这类补丁只改 f32 读数，
+    /// 不改变任何验证集上的输出。`Program::run` 用它跳过应用后的行为重算。
+    #[must_use]
+    pub fn is_behavior_neutral(&self) -> bool {
+        self.edits
+            .iter()
+            .all(|edit| matches!(edit, Edit::SetScale { .. }))
+    }
+
     /// 两个同架构网络之间的最小差集（只含逐点编辑）。
     pub fn diff(from: &Net, to: &Net) -> Result<Self> {
         if from.arch() != to.arch() {
