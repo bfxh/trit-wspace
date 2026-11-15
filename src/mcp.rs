@@ -213,6 +213,55 @@ impl Mcp {
                     })),
                 }
             }
+            "wsp_fix" => {
+                let net = load(args)?;
+                let oracle = required_oracle(args)?;
+                let options = RepairOptions {
+                    max_edits: opt_usize(args, "max_edits", 8),
+                    beam_width: opt_usize(args, "beam_width", 64),
+                    exhaustive_states: opt_u64(args, "exhaustive_states", 200_000),
+                    ..RepairOptions::default()
+                };
+                let before_loss = oracle.loss(&net).map_err(err)?;
+                match ops::repair_net(&net, &oracle, &options).map_err(err)? {
+                    Some((found, work)) => {
+                        let after_loss = oracle.loss(&work).map_err(err)?;
+                        let mut value = json!({
+                            "before_loss": before_loss,
+                            "found": true,
+                            "repair": wire::repair_to_value(&found),
+                            "after_loss": after_loss,
+                            "summary": wire::net_summary(&work),
+                            "artifact": to_wsp(&work),
+                            "verify": {
+                                "exact": oracle.exact(&work).map_err(err)?,
+                                "loss": after_loss,
+                            },
+                        });
+                        if let Some(raw) = args.get("log").and_then(Value::as_str) {
+                            let text = read_log(raw)?;
+                            let mut log = AuditLog::from_jsonl(&text).map_err(err)?;
+                            log.verify_chain().map_err(err)?;
+                            log.record_with_oracle(
+                                "mcp-fix",
+                                &net,
+                                &work,
+                                found.patch.clone(),
+                                true,
+                                false,
+                                Some(&oracle),
+                            )
+                            .map_err(err)?;
+                            value["log"] = json!(log.to_jsonl());
+                        }
+                        Ok(value)
+                    }
+                    None => Ok(json!({
+                        "before_loss": before_loss,
+                        "found": false,
+                    })),
+                }
+            }
             "wsp_propose" => {
                 let net = load(args)?;
                 let oracle = required_oracle(args)?;

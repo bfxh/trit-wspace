@@ -69,6 +69,19 @@ pub fn tools() -> Vec<Value> {
             &["oracle"],
         ),
         tool(
+            "wsp_fix",
+            "一次调用完成修复：读工件 → 求最小补丁 → 验证 → 可选追加审计日志；返回修复前后对比",
+            json!({
+                "artifact": artifact(), "path": {"type": "string"},
+                "oracle": {"type": "object"},
+                "max_edits": {"type": "integer"},
+                "beam_width": {"type": "integer"},
+                "exhaustive_states": {"type": "integer"},
+                "log": {"type": "string", "description": "可选：审计日志 JSONL 文本，修复成功后追加一条"},
+            }),
+            &["oracle"],
+        ),
+        tool(
             "wsp_propose",
             "实测单点/两编辑/三编辑组合的失配变化并按收益排序；不改工件",
             json!({
