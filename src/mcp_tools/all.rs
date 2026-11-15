@@ -413,5 +413,26 @@ pub fn tools() -> Vec<Value> {
             }),
             &["base", "tasks"],
         ),
+        tool(
+            "wsp_optical_verify",
+            "光学器件可写性：按相位噪声 σ 采样，返回误判数与是否可写（判据：误判 = 0）",
+            json!({
+                "sigma": {"type": "number", "description": "相位噪声标准差（弧度），默认 0.3"},
+                "trials": {"type": "integer", "description": "采样轮数，默认 1000"},
+                "seed": {"type": "integer", "description": "确定性噪声种子，默认 42"},
+            }),
+            &[],
+        ),
+        tool(
+            "wsp_snn_verify",
+            "三值脉冲网络：跑 ticks 个 tick，返回净脉冲数与首次发放时刻（脉冲 readout）",
+            json!({
+                "artifact": artifact(), "path": {"type": "string"},
+                "input": {"type": "array", "items": {"type": "integer"}, "description": "每神经元的输入电流"},
+                "ticks": {"type": "integer", "description": "模拟 tick 数，默认 20"},
+                "threshold": {"type": "integer", "description": "发放阈值，默认 1"},
+            }),
+            &[],
+        ),
     ]
 }

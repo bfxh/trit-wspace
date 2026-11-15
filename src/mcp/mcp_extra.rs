@@ -40,6 +40,8 @@ pub(super) fn call(name: &str, args: &Value) -> Result<Value, String> {
         "wsp_quantize_delta" => quantize_delta(args),
         "wsp_certify" => certify(args),
         "wsp_task_trim" => task_trim(args),
+        "wsp_optical_verify" => optical_verify(args),
+        "wsp_snn_verify" => snn_verify(args),
         other => Err(format!("未知工具：{other}")),
     }
 }
@@ -779,4 +781,52 @@ fn write_path(raw: &str) -> Result<PathBuf, String> {
         .file_name()
         .ok_or_else(|| "路径没有文件名".to_string())?;
     Ok(parent.join(name))
+}
+
+/// 光学器件可写性：按相位噪声 σ 采样，误判为 0 即可写。
+fn optical_verify(args: &Value) -> Result<Value, String> {
+    let sigma = args.get("sigma").and_then(Value::as_f64).unwrap_or(0.3);
+    let trials = opt_usize(args, "trials", 1000);
+    let mut seed = args.get("seed").and_then(Value::as_u64).unwrap_or(42);
+    let mut misjudged = 0usize;
+    for _ in 0..trials {
+        for q in [1i8, -1] {
+            let n = sigma * crate::optical::noise(&mut seed);
+            if crate::optical::OpticalDevice::roundtrip(q, n) != q {
+                misjudged += 1;
+            }
+        }
+    }
+    Ok(json!({
+        "misjudged": misjudged,
+        "samples": trials * 2,
+        "sigma": sigma,
+        "writable": misjudged == 0,
+    }))
+}
+
+/// 三值脉冲网络：跑 ticks 个 tick，返回净脉冲数与首次发放时刻。
+fn snn_verify(args: &Value) -> Result<Value, String> {
+    let net = load(args)?;
+    let layer = net.layers().first().ok_or("需要至少一层")?;
+    let w: Vec<i8> = layer.trits().iter().map(|&t| i8::from(t)).collect();
+    let th = i32::try_from(opt_usize(args, "threshold", 1))
+        .unwrap_or(1)
+        .max(1);
+    let ticks = opt_usize(args, "ticks", 20);
+    let input: Vec<i32> = args
+        .get("input")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|v| i32::try_from(v.as_i64().unwrap_or(0)).unwrap_or(0))
+                .collect()
+        })
+        .unwrap_or_default();
+    let lif = crate::snn::Lif::new(w, th).map_err(|e| e.to_string())?;
+    let trace = lif.run(&input, ticks);
+    Ok(json!({
+        "spikes": trace.spikes,
+        "first_spike": trace.first_spike,
+    }))
 }
