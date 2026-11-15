@@ -347,13 +347,101 @@ impl Lm {
     }
 }
 
-/// 一次解码对照的结果：名字、通过数、各规则失败次数、失败样例。
+/// 一次解码对照的结果：名字、通过数、各规则失败次数、失败样例、全部生成文本。
 type DecodeReport<'a> = (
     &'a str,
     usize,
     HashMap<&'static str, usize>,
     Vec<(String, String, Vec<Issue>)>,
+    Vec<String>,
 );
+
+/// 句长分桶（字符数）：0–5 / 6–10 / 11–15 / 16–20 / 21–30 / 31–40 / 41+。
+fn length_distribution(texts: &[String]) -> Vec<f64> {
+    let mut buckets = [0.0f64; 7];
+    for text in texts {
+        let bucket = match text.chars().count() {
+            0..=5 => 0,
+            6..=10 => 1,
+            11..=15 => 2,
+            16..=20 => 3,
+            21..=30 => 4,
+            31..=40 => 5,
+            _ => 6,
+        };
+        buckets[bucket] += 1.0;
+    }
+    let total = texts.len().max(1) as f64;
+    buckets.iter().map(|value| value / total).collect()
+}
+
+/// 标点比例：`[逗号, 句号, 问号, 感叹号]`。
+fn punctuation_rates(texts: &[String]) -> Vec<f64> {
+    let mut counts = [0.0f64; 4];
+    let mut total = 0.0f64;
+    for text in texts {
+        for ch in text.chars() {
+            let slot = match ch {
+                '，' | ',' => Some(0),
+                '。' | '.' => Some(1),
+                '？' | '?' => Some(2),
+                '！' | '!' => Some(3),
+                _ => None,
+            };
+            if let Some(index) = slot {
+                counts[index] += 1.0;
+                total += 1.0;
+            }
+        }
+    }
+    if total == 0.0 {
+        return vec![0.0; 4];
+    }
+    counts.iter().map(|value| value / total).collect()
+}
+
+/// JS 散度（离散分布）。
+fn js_divergence(left: &[f64], right: &[f64]) -> f64 {
+    let mid: Vec<f64> = left
+        .iter()
+        .zip(right)
+        .map(|(a, b)| (a + b) / 2.0)
+        .collect();
+    let kl = |a: &[f64], b: &[f64]| -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| {
+                if *x > 0.0 && *y > 0.0 {
+                    x * (x / y).ln()
+                } else {
+                    0.0
+                }
+            })
+            .sum()
+    };
+    (kl(left, &mid) + kl(right, &mid)) / 2.0
+}
+
+/// L1 距离。
+fn l1(left: &[f64], right: &[f64]) -> f64 {
+    left.iter()
+        .zip(right)
+        .map(|(a, b)| (a - b).abs())
+        .sum()
+}
+
+/// 完全相同的句子占比。
+fn duplicate_rate(texts: &[String]) -> f64 {
+    if texts.is_empty() {
+        return 0.0;
+    }
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for text in texts {
+        *seen.entry(text.as_str()).or_insert(0) += 1;
+    }
+    let repeats: usize = seen.values().filter(|count| **count > 1).map(|count| count - 1).sum();
+    repeats as f64 / texts.len() as f64
+}
 
 fn main() {
     let pairs = load("data/s1.jsonl");
@@ -498,6 +586,7 @@ fn main() {
         let mut passed = 0usize;
         let mut by_code: HashMap<&'static str, usize> = HashMap::new();
         let mut samples = Vec::new();
+        let mut generated: Vec<String> = Vec::new();
         for pair in valid {
             let mut prefix = vec![bos];
             for ch in pair.code.chars() {
@@ -508,6 +597,7 @@ fn main() {
             prefix.push(sep);
             let text = lm.decode(&lm.generate(&prefix, MAX_GEN, mode));
             let issues = audit(&pair.brief, Some(&text));
+            generated.push(text.clone());
             if issues.is_empty() {
                 passed += 1;
             } else {
@@ -519,30 +609,45 @@ fn main() {
                 samples.push((pair.text.clone(), text, issues));
             }
         }
-        report.push((name, passed, by_code, samples));
+        report.push((name, passed, by_code, samples, generated));
     }
 
     // 基线：模板嘴（它必须 100% 通过）。
     let mut template_passed = 0usize;
+    let mut template_texts: Vec<String> = Vec::new();
     for pair in valid {
-        if audit(&pair.brief, Template.say(&pair.brief).as_deref()).is_empty() {
-            template_passed += 1;
+        if let Some(text) = Template.say(&pair.brief) {
+            if audit(&pair.brief, Some(&text)).is_empty() {
+                template_passed += 1;
+            }
+            template_texts.push(text);
         }
     }
+
+    // V2 的机器指标：与验证集真实句子的分布距离。
+    let reference: Vec<String> = valid.iter().map(|pair| pair.text.clone()).collect();
+    let ref_len = length_distribution(&reference);
+    let ref_punct = punctuation_rates(&reference);
 
     println!("\n=== 读数 ===");
     println!("  训练 loss：{first:.4} → {last:.4}");
     println!(
-        "  Template 基线：{template_passed}/{}（{:.1}%）",
+        "  Template 基线：{template_passed}/{}（{:.1}%）｜句长 JS {:.3}｜标点 L1 {:.3}｜重复率 {:.1}%",
         valid.len(),
-        template_passed as f64 / valid.len().max(1) as f64 * 100.0
+        template_passed as f64 / valid.len().max(1) as f64 * 100.0,
+        js_divergence(&ref_len, &length_distribution(&template_texts)),
+        l1(&ref_punct, &punctuation_rates(&template_texts)),
+        duplicate_rate(&template_texts) * 100.0
     );
 
-    for (name, passed, by_code, samples) in &report {
+    for (name, passed, by_code, samples, generated) in &report {
         println!(
-            "\n  {name}：{passed}/{}（{:.1}%）",
+            "\n  {name}：{passed}/{}（{:.1}%）｜句长 JS {:.3}｜标点 L1 {:.3}｜重复率 {:.1}%",
             valid.len(),
-            *passed as f64 / valid.len().max(1) as f64 * 100.0
+            *passed as f64 / valid.len().max(1) as f64 * 100.0,
+            js_divergence(&ref_len, &length_distribution(generated)),
+            l1(&ref_punct, &punctuation_rates(generated)),
+            duplicate_rate(generated) * 100.0
         );
         let mut codes: Vec<&&str> = by_code.keys().collect();
         codes.sort();
@@ -559,8 +664,8 @@ fn main() {
     // V1 的判据：验证集必须全部通过。当前预期过不了——如实退出，不假装。
     match report
         .iter()
-        .max_by_key(|(_, passed, _, _)| *passed)
-        .map(|(name, passed, _, _)| (*name, *passed))
+        .max_by_key(|(_, passed, _, _, _)| *passed)
+        .map(|(name, passed, _, _, _)| (*name, *passed))
     {
         Some((name, passed)) if passed == valid.len() => {
             println!("\n→ V1 达成：{name} 全部通过 C1–C6");
