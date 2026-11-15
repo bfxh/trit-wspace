@@ -98,7 +98,10 @@ fn main() {
         th: 3,
     }
     .run(&input, 20);
-    println!("判据 3  修剪后 tick 序列改变: {}（before={before:?} after={after:?}）", after != before);
+    println!(
+        "判据 3  修剪后 tick 序列改变: {}（before={before:?} after={after:?}）",
+        after != before
+    );
 
     journal.undo(&mut edited);
     let ok = trits_of(&edited) == q;

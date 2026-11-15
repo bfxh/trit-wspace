@@ -59,7 +59,7 @@ impl WriteProtocol {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optical::{noise, CUTOFF, PHASE_NEG};
+    use crate::optical::{CUTOFF, PHASE_NEG, noise};
 
     /// 判据：无串扰、无噪声时，电压写回逐位还原。
     #[test]
