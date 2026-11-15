@@ -60,6 +60,12 @@
 //! 读不准的位数会折算进 [`Cycle::view`] 的盲区，所以「我读不准」直接变成
 //! 「我该再看一眼」——不需要另造一套机制。（至此第二步与第三步是同一件事的两面。）
 //!
+//! ## 自我监视：多通道自检
+//!
+//! 每拍把四个读数记进 [`Monitor`] 的滑动窗口：`surprise.error` / `surprise.blind` /
+//! `mismatch` / `coverage`。[`Cycle::self_check`] 用「持续越界 + 趋势不降」判断
+//! 「这个行为不对」——单次越界只是噪声，卡住了才是问题。
+//!
 //! 边界：这是一次**运行**，不是一个人。它串起了五个子系统并给出可复算的读数，
 //! 不产生主观体验；能说「我没想到会这样」，说不出「我知道为什么会这样」；
 //! 能自己决定做什么，不能自己决定要什么；能读懂被教过的感受，读不懂没人教过的。
@@ -70,6 +76,7 @@ use crate::affect::Affect;
 use crate::edit::{Journal, Patch};
 use crate::error::{Error, Result};
 use crate::memory::Memory;
+use crate::monitor::{DEFAULT_WINDOW, Monitor};
 use crate::motive::{self, Action, Proposal, View, World};
 use crate::predict::{Predictor, Surprise};
 use crate::reader::{Reader, Reading};
@@ -157,6 +164,7 @@ pub struct Cycle {
     memory: Memory,
     self_model: SelfModel,
     lif: Lif,
+    monitor: Monitor,
     predictor: Predictor,
     reader: Reader,
     last_surprise: Surprise,
@@ -183,6 +191,7 @@ impl Cycle {
             memory: Memory::new(width),
             self_model: SelfModel::new(ASSERTIONS)?,
             lif: all_excitatory(ASSERTIONS, 3)?,
+            monitor: Monitor::new(DEFAULT_WINDOW),
             predictor: Predictor::new(ASSERTIONS)?,
             reader: Reader::new(width)?,
             last_surprise: Surprise::default(),
@@ -240,6 +249,12 @@ impl Cycle {
         let injection: Vec<i32> = truth.iter().map(|trit| i32::from(trit.to_i8())).collect();
         let trace = self.lif.run(&injection, TICKS);
 
+        // 多通道自我监视：每拍记一笔，诊断留给 `self_check`。
+        self.monitor.watch("surprise.error", surprise.error as f64);
+        self.monitor.watch("surprise.blind", surprise.blind as f64);
+        self.monitor.watch("mismatch", mismatch as f64);
+        self.monitor.watch("coverage", coverage);
+
         self.ticks += 1;
         Ok(Step {
             tick: self.ticks,
@@ -258,6 +273,62 @@ impl Cycle {
             correction,
             trace,
         })
+    }
+
+    /// 自我监视器（多通道滑动窗口）。
+    #[must_use]
+    pub fn monitor(&self) -> &Monitor {
+        &self.monitor
+    }
+
+    /// 多通道自检：哪些行为「不对」。
+    ///
+    /// 「不对」不是单次越界，是**持续**越界：通道在窗口里一直有问题、趋势又不降。
+    /// 每条发现都带通道名、最新值、均值、趋势——够定位，不只是「感觉不对」。
+    #[must_use]
+    pub fn self_check(&self) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        for (channel, verdict, alarm) in [
+            (
+                "surprise.error",
+                "预测一直落空：有把握的判断持续被打破",
+                self.monitor.stagnant("surprise.error"),
+            ),
+            (
+                "surprise.blind",
+                "一直在盲区：多拍的预测完全没把握",
+                self.monitor.stagnant("surprise.blind"),
+            ),
+            (
+                "mismatch",
+                "自我描述一直错：说的和实测持续不符",
+                self.monitor.stagnant("mismatch"),
+            ),
+            (
+                "coverage",
+                "一直没开口：自我描述长期空白",
+                self.monitor.pinned_below("coverage", 0.01),
+            ),
+        ] {
+            if !alarm {
+                continue;
+            }
+            let (Some(latest), Some(mean), Some(trend)) = (
+                self.monitor.latest(channel),
+                self.monitor.mean(channel),
+                self.monitor.trend(channel),
+            ) else {
+                continue;
+            };
+            findings.push(Finding {
+                channel,
+                latest,
+                mean,
+                trend,
+                verdict,
+            });
+        }
+        findings
     }
 
     /// 施加一次自我修正（通常是 `Step::correction`），返回可撤销的日志。
@@ -457,6 +528,21 @@ impl Cycle {
         let labels: HashSet<usize> = self.observed.iter().map(|(_, label)| *label).collect();
         labels.len()
     }
+}
+
+/// 一条自我监视的发现：哪个通道、什么样子、为什么算「不对」。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finding {
+    /// 通道名。
+    pub channel: &'static str,
+    /// 最新一笔。
+    pub latest: f64,
+    /// 窗口均值。
+    pub mean: f64,
+    /// 趋势（后半窗口减前半窗口）。
+    pub trend: f64,
+    /// 一句话判断。
+    pub verdict: &'static str,
 }
 
 /// `n` 个神经元全兴奋互连（自反馈为 0）、给定阈值。

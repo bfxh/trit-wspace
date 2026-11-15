@@ -97,6 +97,7 @@ pub mod mcp;
 mod mcp_tools;
 pub mod memory;
 pub mod merge;
+pub mod monitor;
 pub mod motive;
 pub mod net;
 pub mod neuro_check;
