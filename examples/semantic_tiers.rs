@@ -184,6 +184,83 @@ fn main() {
         features.len() * TIERS,
         features.len() * 2
     );
+    split_robustness(items);
+}
+
+/// 切分稳健性：同一份数据用「固定阈值」与「分位数 33/66」两种切法，
+/// 各跑「类质心 + 贪心」与「感知机训练 + 贪心」，看结论是否依赖阈值。
+fn split_robustness(items: &[Value]) {
+    let scores: Vec<f64> = items
+        .iter()
+        .map(|item| item["score"].as_f64().expect("score"))
+        .collect();
+    let mut sorted = scores.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).expect("score 可比较"));
+    let q33 = sorted[sorted.len() * 33 / 100];
+    let q66 = sorted[sorted.len() * 66 / 100];
+    println!("\n=== 切分稳健性（同一数据、两种切法，每档仍取 {PER_TIER} 对）===");
+    println!("分位点：33% = {q33:.2}，66% = {q66:.2}");
+    println!(
+        "{:<14} {:>12} {:>10} {:>10} {:>10} {:>10} {:>8}",
+        "切分", "低/中/高", "类质心初始", "类质心后", "训练初始", "训练后", "库 loss"
+    );
+    for (label, low, high) in [
+        ("固定 1.5/3.5", 1.5_f64, 3.5_f64),
+        ("分位数 33/66", q33, q66),
+    ] {
+        let mut tiers: [Vec<&Value>; TIERS] = [Vec::new(), Vec::new(), Vec::new()];
+        for item in items {
+            let score = item["score"].as_f64().expect("score");
+            let tier = if score < low {
+                0
+            } else if score <= high {
+                1
+            } else {
+                2
+            };
+            tiers[tier].push(item);
+        }
+        let selected: Vec<(usize, &Value)> = tiers
+            .iter()
+            .enumerate()
+            .flat_map(|(tier, list)| list.iter().take(PER_TIER).map(move |item| (tier, *item)))
+            .collect();
+        let cols = floats(selected[0].1, "a").len();
+        let features: Vec<Vec<f32>> = selected
+            .iter()
+            .map(|(_, item)| {
+                let a = floats(item, "a");
+                let b = floats(item, "b");
+                trit_row(&a.iter().zip(&b).map(|(x, y)| x - y).collect::<Vec<f32>>())
+                    .iter()
+                    .map(|trit| f32::from(trit.to_i8()))
+                    .collect()
+            })
+            .collect();
+        let centroids = centroids(&selected, cols);
+        let bias = vec![0.0f32; 2];
+        let allowed: Vec<usize> = (0..cols).collect();
+
+        let (mut weights, expected) = binary_init(&centroids, &selected, cols);
+        let (centroid_initial, centroid_final, _) =
+            greedy(&mut weights, &bias, 2, cols, &features, &expected, &allowed);
+
+        let mut trained = train_rows(&features, &expected, 2, cols, 20);
+        let (trained_initial, trained_final, _) =
+            greedy(&mut trained, &bias, 2, cols, &features, &expected, &allowed);
+        let trits: Vec<i8> = trained.iter().map(|&value| value as i8).collect();
+        let loss = library_loss(&trits, &bias, 2, cols, &features, &expected);
+        println!(
+            "{:<14} {:>12} {:>10} {:>10} {:>10} {:>10} {:>8.4}",
+            label,
+            format!("{}/{}/{}", tiers[0].len(), tiers[1].len(), tiers[2].len()),
+            centroid_initial,
+            centroid_final,
+            trained_initial,
+            trained_final,
+            loss
+        );
+    }
 }
 
 struct Run {
