@@ -3,9 +3,12 @@
 //! 核心问题：状态机有没有「冗余」？权重的同一行为有多个等价解，状态机应该没有——
 //! 改一条转换就是一条，`repair` 必须找到对应的那些 trit 才能修回。
 
+use trit_wspace::Net;
 use trit_wspace::Trit;
 use trit_wspace::grouped::GroupedLayer;
 use trit_wspace::grouped_repair;
+use trit_wspace::net::Layer;
+use trit_wspace::oracle::Oracle;
 use trit_wspace::repair::{RepairOptions, repair};
 use trit_wspace::state_machine::{ALPHABET, INPUTS, Machine, STATES, all_sequences};
 
@@ -115,6 +118,85 @@ fn main() {
     for (state, input) in &inert {
         println!("  非承重：状态 {state} + 输入 {input}（改它不改变任何 trace）");
     }
+
+    // 规模增长：5 / 8 / 10 状态，破坏 1 条转换，看 repair 的 evaluated 怎么涨
+    println!("\n=== 规模增长（破坏 1 条转换）===");
+    println!(
+        "{:>6} {:>6} {:>10} {:>8} {:>10} {:>8}",
+        "状态", "输入", "转移表trit", "判定数", "evaluated", "编辑数"
+    );
+    for (states, inputs) in [(5usize, 3usize), (8, 3), (10, 3)] {
+        let next = random_next(states, inputs, 7);
+        let (_, oracle) = machine_pair(&next, states, inputs);
+        let mut broken_next = next.clone();
+        broken_next[0][0] = (next[0][0] + 1) % states;
+        let (broken, _) = machine_pair(&broken_next, states, inputs);
+        let verdict = repair(&broken, &oracle, &RepairOptions::default()).expect("repair");
+        match verdict {
+            Some(found) => println!(
+                "{states:>6} {inputs:>6} {:>10} {:>8} {:>10} {:>8}",
+                states * states * inputs,
+                oracle.len() * states,
+                found.evaluated,
+                found.patch.len()
+            ),
+            None => println!(
+                "{states:>6} {inputs:>6} {:>10} {:>8} {:>10} {:>8}",
+                states * states * inputs,
+                oracle.len() * states,
+                "-",
+                "未找到"
+            ),
+        }
+    }
+}
+
+/// 随机转移表（同一个 seed 必然给出同一张表）。
+fn random_next(states: usize, inputs: usize, seed: u64) -> Vec<Vec<usize>> {
+    let mut rng = seed;
+    (0..states)
+        .map(|_| {
+            (0..inputs)
+                .map(|_| (lcg(&mut rng) as usize) % states)
+                .collect()
+        })
+        .collect()
+}
+
+/// 转移表 → `(Net, Oracle)`；输入 0/1、输出 ±1。
+fn machine_pair(next: &[Vec<usize>], states: usize, inputs: usize) -> (Net, Oracle) {
+    let alphabet = states * inputs;
+    let mut trits = vec![Trit::Neg; states * alphabet];
+    for (state, row) in next.iter().enumerate() {
+        for (input, &target) in row.iter().enumerate() {
+            trits[target * alphabet + state * inputs + input] = Trit::Pos;
+        }
+    }
+    let trits_i8: Vec<i8> = trits.iter().map(|trit| trit.to_i8()).collect();
+    let net = Net::new(vec![
+        Layer::new(states, alphabet, &trits_i8, &vec![0i8; states]).expect("layer"),
+    ])
+    .expect("net");
+    let mut inputs_vec = Vec::with_capacity(alphabet);
+    let mut outputs = Vec::with_capacity(alphabet);
+    for (state, row) in next.iter().enumerate() {
+        for (input, &target) in row.iter().enumerate() {
+            let mut probe = vec![Trit::Zero; alphabet];
+            probe[state * inputs + input] = Trit::Pos;
+            inputs_vec.push(probe);
+            let mut want = vec![Trit::Neg; states];
+            want[target] = Trit::Pos;
+            outputs.push(want);
+        }
+    }
+    (net, Oracle::new(inputs_vec, outputs).expect("oracle"))
+}
+
+fn lcg(seed: &mut u64) -> u64 {
+    *seed = seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    *seed >> 33
 }
 
 /// 成对编辑：枚举两条编辑的组合，找第一个让 `loss == 0` 的。
