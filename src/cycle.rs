@@ -1,4 +1,4 @@
-//! 一次完整运行：把感受、记忆、标签自检、自我描述、脉冲接成一条通路。
+//! 一次完整运行：把感受、记忆、标签自检、自我描述、预测、脉冲接成一条通路。
 //!
 //! 之前几件「器官」各自能跑、各自有判据，但从来没有在同一次运行里互相喂过。
 //! 这里把它们串起来，顺序是有依赖的，不是并列的调用清单：
@@ -15,8 +15,9 @@
 //!      └─→ 实测断言表 truth
 //!            = [愉悦, 唤醒, 支配, 记得住, 标签站得住]
 //!              │
-//!              ├─→ SelfModel::mismatch/correct   说错了几位、要改哪几位
-//!              └─→ Lif::run(truth, 4)            放电读数
+//!              ├─→ SelfModel::mismatch/correct       说错了几位、要改哪几位
+//!              ├─→ Predictor::assess(上一拍, truth)   我本来以为这一拍会怎样
+//!              └─→ Lif::run(truth, 4)                放电读数
 //! ```
 //!
 //! ## 一条纪律：运行不擅自改写自我描述
@@ -25,14 +26,24 @@
 //! [`Cycle::commit`]，改了还能 [`Cycle::revert`] 撤销。自我模型的价值就在这一步
 //! 是可选的——如果每拍都自动改正，「它对自己说了什么」就没有独立地位了。
 //!
+//! ## 预期：第一次能说「我没想到」
+//!
+//! 每拍用上一拍的 `truth` 预测本拍（一阶三值转移，见 `crate::predict`），
+//! **先评估惊讶、再学习**。第一拍没有上一拍，所以 `predicted` 全 `Zero`、
+//! `surprise.blind == ASSERTIONS`——它诚实表示「我还没有任何预期」，而不是假装猜中。
+//!
+//! 这一步让「问题」第一次有了可计算的入口：`error` 持续不为零，就是「它一直没料到」；
+//! `blind` 持续不为零，就是「它一直在盲区里」。两个都要看——只报 `error` 会奖励
+//! 不预测的懒惰（什么都不猜就永远不会错）。
+//!
 //! ## 脉冲那一步的语义
 //!
 //! 五个神经元全兴奋互连（自反馈为 0）、阈值 3：单条断言的注入只有 ±1，不足以
 //! 发放；**两条同号断言同时注入才会点燃**。于是放电数是「这一拍它的自我描述有
 //! 多少内部一致」的指纹——而不是又一个与前面无关的模块。
 //!
-//! 边界：这是一次**运行**，不是一个人。它串起了四个子系统并给出可复算的读数，
-//! 不产生主观体验。
+//! 边界：这是一次**运行**，不是一个人。它串起了五个子系统并给出可复算的读数，
+//! 不产生主观体验；能说「我没想到会这样」，说不出「我知道为什么会这样」。
 
 use std::collections::HashSet;
 
@@ -40,6 +51,7 @@ use crate::affect::Affect;
 use crate::edit::{Journal, Patch};
 use crate::error::{Error, Result};
 use crate::memory::Memory;
+use crate::predict::{Predictor, Surprise};
 use crate::self_model::SelfModel;
 use crate::snn::{Lif, SpikeTrace};
 use crate::taxonomy::{self, LabelQuality};
@@ -70,6 +82,10 @@ pub struct Step {
     pub label_quality: LabelQuality,
     /// 实测断言表：`[愉悦, 唤醒, 支配, 记得住, 标签站得住]`。
     pub truth: Vec<Trit>,
+    /// 对本拍 `truth` 的预测——由上一拍推出；第 1 拍没有上一拍，全 `Zero`。
+    pub predicted: Vec<Trit>,
+    /// 预期与实际的差：`error` 是有把握却落空，`blind` 是没把握。
+    pub surprise: Surprise,
     /// 它自己的说法（自我描述）。
     pub claims: Vec<Trit>,
     /// 说错了几位（`Zero` 不计）。
@@ -100,13 +116,15 @@ impl Step {
     }
 }
 
-/// 一个把四件器官串起来的运行体。
+/// 一个把五件器官串起来的运行体。
 #[derive(Clone, Debug)]
 pub struct Cycle {
     affect: Affect,
     memory: Memory,
     self_model: SelfModel,
     lif: Lif,
+    predictor: Predictor,
+    last_truth: Option<Vec<Trit>>,
     observed: Vec<(Vec<Trit>, usize)>,
     ticks: usize,
 }
@@ -114,7 +132,7 @@ pub struct Cycle {
 impl Cycle {
     /// 新建：记忆宽度 `width`、自我描述 `ASSERTIONS` 位、脉冲网络 `ASSERTIONS` 个神经元。
     ///
-    /// 一开始什么都不知道（自我描述全 `Zero`），记忆为空，感受中性。
+    /// 一开始什么都不知道（自我描述全 `Zero`、预测器空），记忆为空，感受中性。
     pub fn new(width: usize) -> Result<Self> {
         if width == 0 {
             return Err(Error::Shape {
@@ -128,12 +146,14 @@ impl Cycle {
             memory: Memory::new(width),
             self_model: SelfModel::new(ASSERTIONS)?,
             lif: all_excitatory(ASSERTIONS, 3)?,
+            predictor: Predictor::new(ASSERTIONS)?,
+            last_truth: None,
             observed: Vec::new(),
             ticks: 0,
         })
     }
 
-    /// 一拍：写记忆 → 召回 → 标签自检 → 实测断言 → 自我对照 → 放电。
+    /// 一拍：写记忆 → 召回 → 标签自检 → 实测断言 → 预测/惊讶 → 自我对照 → 放电。
     ///
     /// `sense` 是这一拍测到的感受（由调用方从行为反推），`observation` 是记忆宽度
     /// 的观测模式，`label` 是给它打的标签。
@@ -151,6 +171,23 @@ impl Cycle {
 
         // 实测：全部由前面的器官产生，不是外部传进来的结论。
         let truth = self.truth(&quality);
+
+        // 预期：用上一拍的 truth 预测本拍；先评估惊讶，再把这次转移学进去。
+        let predicted = match &self.last_truth {
+            Some(previous) => self.predictor.predict(previous)?,
+            None => vec![Trit::Zero; ASSERTIONS],
+        };
+        let surprise = match &self.last_truth {
+            Some(previous) => self.predictor.assess(previous, &truth)?,
+            None => Surprise {
+                error: 0,
+                blind: ASSERTIONS,
+            },
+        };
+        if let Some(previous) = self.last_truth.take() {
+            self.predictor.learn(&previous, &truth)?;
+        }
+        self.last_truth = Some(truth.clone());
 
         // 自我描述 vs 实测：只报告，不擅自改写。
         let claims = self.self_model.bits();
@@ -172,6 +209,8 @@ impl Cycle {
             labels: self.distinct_labels(),
             label_quality: quality,
             truth,
+            predicted,
+            surprise,
             claims,
             mismatch,
             coverage,
@@ -211,6 +250,12 @@ impl Cycle {
     #[must_use]
     pub fn self_model(&self) -> &SelfModel {
         &self.self_model
+    }
+
+    /// 预测器（它学到的一阶转移）。
+    #[must_use]
+    pub fn predictor(&self) -> &Predictor {
+        &self.predictor
     }
 
     /// 已跑了几拍。

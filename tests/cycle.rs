@@ -8,6 +8,7 @@
 use trit_wspace::Trit;
 use trit_wspace::affect::Affect;
 use trit_wspace::cycle::{ASSERTIONS, Cycle, Step, TICKS};
+use trit_wspace::predict::Surprise;
 
 const P: Trit = Trit::Pos;
 const N: Trit = Trit::Neg;
@@ -193,4 +194,75 @@ fn ticks_and_objects_accumulate() {
     assert_eq!(cycle.ticks(), 6);
     assert_eq!(cycle.memory().stored(), 6);
     assert_eq!(cycle.observed().len(), 6);
+}
+
+/// 13. 第一拍没有预期：预测全 `Zero`，整条都是盲，但没有说错。
+#[test]
+fn first_step_has_no_expectation() {
+    let mut cycle = Cycle::new(4).expect("new");
+    let step = cycle.step(Affect::new(P, P, N), A1, 0).expect("step");
+    assert_eq!(step.predicted, vec![Z; ASSERTIONS]);
+    assert_eq!(
+        step.surprise,
+        Surprise {
+            error: 0,
+            blind: ASSERTIONS
+        },
+        "第一拍诚实地表示「我还没有任何预期」"
+    );
+    assert!(!step.surprise.is_surprised());
+    assert!(step.surprise.is_blind());
+}
+
+/// 14. 学会稳定态之后不再惊讶；遇到变化才惊讶——这是「知道问题」的入口。
+#[test]
+fn steady_state_becomes_unremarkable_and_change_startles() {
+    let mut cycle = Cycle::new(4).expect("new");
+    let steps = six_ticks(&mut cycle);
+
+    assert_eq!(steps[0].surprise.blind, ASSERTIONS, "第 1 拍无预期");
+    assert_eq!(
+        steps[1].surprise.blind, ASSERTIONS,
+        "第 2 拍还没学过这个起点"
+    );
+    assert_eq!(
+        steps[2].surprise,
+        Surprise { error: 0, blind: 0 },
+        "第 3 拍已学会「稳定态维持稳定」，于是既不盲也不惊"
+    );
+
+    // 第 4 拍感受与标签同时翻面：truth 从 [P,Z,N,Pos,Neg] 变成 [N,P,P,Pos,Pos]
+    assert_eq!(steps[3].truth[..3], [N, P, P]);
+    assert_eq!(steps[3].surprise.error, 4, "四条断言被落空，这就是惊讶");
+    assert!(steps[3].surprise.is_surprised());
+    assert_eq!(
+        steps[5].surprise,
+        Surprise { error: 0, blind: 0 },
+        "新稳态也学会了，惊讶归零"
+    );
+}
+
+/// 15. 预测器只覆盖它真正见过的起点状态，不会凭空变出预期。
+#[test]
+fn predictor_covers_only_seen_starting_states() {
+    let mut cycle = Cycle::new(4).expect("new");
+    assert_eq!(cycle.predictor().covered(), 0, "一开始什么都没学");
+    let steps = six_ticks(&mut cycle);
+    // 六拍里 truths 只有两个不同取值：前段 [P,Z,N,Pos,Neg]、后段 [N,P,P,Pos,Pos]
+    assert_eq!(steps[0].truth, steps[1].truth);
+    assert_eq!(steps[3].truth, steps[5].truth);
+    assert_eq!(cycle.predictor().covered(), 2, "只学过两个不同的起点状态");
+}
+
+/// 16. 盲区随学习收缩：前期整条都盲，学会后盲位归零。
+#[test]
+fn blindness_shrinks_as_it_learns() {
+    let mut cycle = Cycle::new(4).expect("new");
+    let steps = six_ticks(&mut cycle);
+    let blind: Vec<usize> = steps.iter().map(|step| step.surprise.blind).collect();
+    assert_eq!(blind[0], ASSERTIONS);
+    assert_eq!(blind[2], 0);
+    assert_eq!(blind[5], 0);
+    let errors: usize = steps.iter().map(|step| step.surprise.error).sum();
+    assert_eq!(errors, 4, "全程只在该惊讶的那一拍惊讶过一次");
 }

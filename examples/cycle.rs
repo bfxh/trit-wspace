@@ -7,6 +7,7 @@
 use trit_wspace::Trit;
 use trit_wspace::affect::Affect;
 use trit_wspace::cycle::{ASSERTIONS, Cycle, Step};
+use trit_wspace::predict::Surprise;
 
 const P: Trit = Trit::Pos;
 const N: Trit = Trit::Neg;
@@ -27,9 +28,11 @@ fn show(step: &Step) {
         step.labels,
         step.label_quality.verdict()
     );
+    println!("    实测 {:?}｜预测 {:?}", step.truth, step.predicted);
     println!(
-        "    实测 {:?}｜它说 {:?}｜说错 {} 覆盖 {:.0}%｜召回{}｜放电 {}",
-        step.truth,
+        "    惊讶 error {} / 盲 {}｜它说 {:?}｜说错 {} 覆盖 {:.0}%｜召回{}｜放电 {}",
+        step.surprise.error,
+        step.surprise.blind,
         step.claims,
         step.mismatch,
         step.coverage * 100.0,
@@ -69,6 +72,11 @@ fn main() {
     println!(
         "  召回精确 {exact}/6 —— n=4 装 3 个高度相关的模式会串扰（Hopfield 容量 ≈ 0.138·n），\n  这是记忆的固有性质，不是这次的 bug"
     );
+    let surprises: Vec<(usize, usize)> = steps
+        .iter()
+        .map(|step| (step.surprise.error, step.surprise.blind))
+        .collect();
+    println!("  惊讶的演化（error/盲，按拍）：{surprises:?}");
 
     println!("\n=== 2. 运行不擅自改写自我描述 ===");
     println!(
@@ -119,6 +127,14 @@ fn main() {
         exact < steps.len(),
         "n=4 装 3 个相关模式必然串扰（容量 ≈ 0.138·n）：{exact}/6"
     );
+    assert_eq!(steps[0].surprise.blind, ASSERTIONS, "第 1 拍没有任何预期");
+    assert_eq!(
+        steps[2].surprise,
+        Surprise { error: 0, blind: 0 },
+        "学会稳定态后不再惊讶"
+    );
+    assert_eq!(steps[3].surprise.error, 4, "truth 翻面带来 4 位惊讶");
+    assert_eq!(cycle.predictor().covered(), 2, "只学过两个起点状态");
     assert_eq!(last.mismatch, 0);
     assert_eq!(last.coverage, 0.0, "沉默不是自知");
     assert!(step.mismatch == 1, "声称里有一条与实测相反");

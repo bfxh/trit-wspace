@@ -103,6 +103,7 @@ pub mod optical_write;
 pub mod oracle;
 pub mod perm_key;
 pub mod perturb;
+pub mod predict;
 pub mod probe;
 pub mod program;
 pub mod project;
