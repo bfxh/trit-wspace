@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>跟它说句话</title>
+<style>
+  body { font-family: system-ui, "Microsoft YaHei", sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px; color: #222; }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  .hint { color: #666; font-size: 13px; margin-bottom: 20px; line-height: 1.6; }
+  #log { border: 1px solid #ddd; border-radius: 8px; padding: 12px; height: 320px; overflow-y: auto; background: #fafafa; }
+  .row { margin: 8px 0; line-height: 1.6; white-space: pre-wrap; }
+  .me { color: #0a5; }
+  .it { color: #36c; }
+  .bar { display: flex; gap: 8px; margin-top: 12px; }
+  input { flex: 1; padding: 10px 12px; border: 1px solid #ccc; border-radius: 8px; font-size: 15px; }
+  button { padding: 10px 20px; border: 0; border-radius: 8px; background: #36c; color: #fff; font-size: 15px; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #state { margin-top: 16px; font-size: 12px; color: #555; background: #f4f4f4; padding: 12px; border-radius: 8px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>跟它说句话</h1>
+<p class="hint">
+  它不懂中文。你打的字会先被翻译成「观测」（关键词 → 27 态感受），它按自己那一套算出读数，
+  再把读数翻译回中文。<strong>「听懂」的部分只有一张关键词表。</strong>
+</p>
+<div id="log"></div>
+<div class="bar">
+  <input id="text" placeholder="比如：我今天开心，但有点累" autocomplete="off">
+  <button id="go" onclick="send()">说</button>
+</div>
+<pre id="state">还没说话。</pre>
+<script>
+const log = document.getElementById('log');
+const input = document.getElementById('text');
+const go = document.getElementById('go');
+const state = document.getElementById('state');
+
+function add(who, text) {
+  const div = document.createElement('div');
+  div.className = 'row ' + (who === '你' ? 'me' : 'it');
+  div.textContent = who + '：' + text;
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+}
+
+async function send() {
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  add('你', text);
+  go.disabled = true;
+  try {
+    const res = await fetch('/api/say', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text })
+    });
+    const data = await res.json();
+    add('它', data.reply);
+    state.textContent = JSON.stringify(data, null, 2);
+  } catch (err) {
+    add('它', '连不上了：' + err);
+  } finally {
+    go.disabled = false;
+    input.focus();
+  }
+}
+
+input.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
+input.focus();
+</script>
+</body>
+</html>
