@@ -128,6 +128,13 @@ impl Default for Priors {
 pub trait World {
     /// 世界的一拍：这一拍测到的感受、观测模式、标签。
     fn observe(&mut self) -> (Affect, Vec<Trit>, usize);
+
+    /// 聚焦某一位的观测——默认转发到 [`Self::observe`]。
+    ///
+    /// 实现可以选择「只揭示这一位」，也可以原样返回全部。
+    fn observe_focus(&mut self, _focus: Option<usize>) -> (Affect, Vec<Trit>, usize) {
+        self.observe()
+    }
 }
 
 /// 它能做的动作，全部可枚举。
@@ -197,6 +204,8 @@ pub struct View {
     pub ambivalence: f64,
     /// 其中**还未被解释**的部分（0..=1）——已解释的矛盾不该急着取舍。
     pub unexplained: f64,
+    /// 预测里第一处说错的位——`Observe` 会聚焦它。
+    pub focus: Option<usize>,
     /// 报警通道的位掩码——不同报警指向不同动作。
     pub alarm_mask: u8,
 }
@@ -248,7 +257,10 @@ pub fn propose_with(view: &View, priors: &Priors) -> Vec<Proposal> {
     }
 
     // 「预测落空」「一直在盲区」这两类报警，指向「去看一眼」。
-    let observe_hint = if view.alarm_mask & (ALARM_SURPRISE_ERROR | ALARM_SURPRISE_BLIND) != 0 {
+    // 报警指向「去看」；另外，如果刚才说错过了哪一位，也值得去看一眼。
+    let observe_hint = if view.alarm_mask & (ALARM_SURPRISE_ERROR | ALARM_SURPRISE_BLIND) != 0
+        || view.focus.is_some()
+    {
         priors.alarm_hint
     } else {
         0.0

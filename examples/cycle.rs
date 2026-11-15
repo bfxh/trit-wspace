@@ -130,7 +130,11 @@ fn main() {
     assert_eq!(steps[0].surprise.blind, ASSERTIONS, "第 1 拍没有任何预期");
     assert_eq!(
         steps[2].surprise,
-        Surprise { error: 0, blind: 0 },
+        Surprise {
+            error: 0,
+            blind: 0,
+            first_error: None
+        },
         "学会稳定态后不再惊讶"
     );
     assert_eq!(steps[3].surprise.error, 4, "truth 翻面带来 4 位惊讶");

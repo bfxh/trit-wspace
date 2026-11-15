@@ -50,6 +50,8 @@ pub struct Surprise {
     pub error: usize,
     /// 没把握（没学过或打平）的位数。
     pub blind: usize,
+    /// 第一处「有把握却落空」的位——`None` 表示没说错。
+    pub first_error: Option<usize>,
 }
 
 impl Surprise {
@@ -160,6 +162,9 @@ impl Predictor {
                 surprise.blind += 1;
             } else if guess != *fact {
                 surprise.error += 1;
+                if surprise.first_error.is_none() {
+                    surprise.first_error = Some(bit);
+                }
             }
         }
         Ok(surprise)

@@ -246,6 +246,7 @@ impl Cycle {
             None => Surprise {
                 error: 0,
                 blind: ASSERTIONS,
+                first_error: None,
             },
         };
         self.last_surprise = surprise;
@@ -459,6 +460,7 @@ impl Cycle {
                 .is_some_and(|truth| self.predictor.seen(truth).unwrap_or(false)),
             ambivalence: self.blend.ambivalence(),
             unexplained: self.blend.unexplained(),
+            focus: self.last_surprise.first_error,
             alarm_mask,
         }
     }
@@ -517,7 +519,8 @@ impl Cycle {
         let mut explained = 0usize;
         let step = match choice.action {
             Action::Observe => {
-                let (sense, observation, label) = world.observe();
+                let focus = self.view().focus;
+                let (sense, observation, label) = world.observe_focus(focus);
                 Some(self.step(sense, &observation, label)?)
             }
             Action::Speak(index) => {

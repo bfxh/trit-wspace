@@ -70,7 +70,11 @@ fn learning_one_transition_makes_it_exact() {
     assert_eq!(predictor.covered(), 1);
     assert_eq!(
         predictor.assess(&from, &to).expect("assess"),
-        Surprise { error: 0, blind: 0 }
+        Surprise {
+            error: 0,
+            blind: 0,
+            first_error: None
+        }
     );
 }
 

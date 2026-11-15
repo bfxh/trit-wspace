@@ -208,7 +208,8 @@ fn first_step_has_no_expectation() {
         step.surprise,
         Surprise {
             error: 0,
-            blind: ASSERTIONS
+            blind: ASSERTIONS,
+            first_error: None
         },
         "第一拍诚实地表示「我还没有任何预期」"
     );
@@ -229,7 +230,11 @@ fn steady_state_becomes_unremarkable_and_change_startles() {
     );
     assert_eq!(
         steps[2].surprise,
-        Surprise { error: 0, blind: 0 },
+        Surprise {
+            error: 0,
+            blind: 0,
+            first_error: None
+        },
         "第 3 拍已学会「稳定态维持稳定」，于是既不盲也不惊"
     );
 
@@ -239,7 +244,11 @@ fn steady_state_becomes_unremarkable_and_change_startles() {
     assert!(steps[3].surprise.is_surprised());
     assert_eq!(
         steps[5].surprise,
-        Surprise { error: 0, blind: 0 },
+        Surprise {
+            error: 0,
+            blind: 0,
+            first_error: None
+        },
         "新稳态也学会了，惊讶归零"
     );
 }
