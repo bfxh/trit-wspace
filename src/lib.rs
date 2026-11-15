@@ -113,6 +113,7 @@ pub mod semantic_tiers;
 pub mod sequence;
 pub mod shard;
 pub mod snn;
+pub mod state_machine;
 pub mod stats;
 pub mod task;
 pub mod task_merge;
