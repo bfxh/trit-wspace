@@ -54,7 +54,18 @@ impl Lif {
     /// 越过 `±th` 就发一个 `±1` 脉冲、膜电位清零、进入 2 tick 不应期。
     #[must_use]
     pub fn run(&self, input: &[i32], ticks: usize) -> SpikeTrace {
-        let mut v = vec![0i32; self.n];
+        self.run_from(&[], input, ticks)
+    }
+
+    /// 指定初始膜电位的版本——状态空间穷举的入口。
+    ///
+    /// `initial` 不足 `n` 位时按 0 补齐、多余部分忽略（与 `input` 的宽松策略一致）。
+    /// 动力学本身不变：给定 `(initial, input, ticks)` 轨迹唯一。
+    #[must_use]
+    pub fn run_from(&self, initial: &[i32], input: &[i32], ticks: usize) -> SpikeTrace {
+        let mut v: Vec<i32> = (0..self.n)
+            .map(|i| initial.get(i).copied().unwrap_or(0))
+            .collect();
         let mut refr = vec![0usize; self.n];
         let mut spikes = vec![0i32; self.n];
         let mut first: Vec<Option<usize>> = vec![None; self.n];
@@ -98,6 +109,65 @@ impl Lif {
 #[must_use]
 pub fn exhaustive_traces(lif: &Lif, inputs: &[Vec<i32>], ticks: usize) -> Vec<SpikeTrace> {
     inputs.iter().map(|x| lif.run(x, ticks)).collect()
+}
+
+/// 有界状态空间下的行为等价判定：返回第一个反例 `(初始膜电位, 输入)`。
+///
+/// 这是 `Oracle` 的 SNN 对应物：`Oracle` 穷举**输入域**，这里额外穷举
+/// **膜电位初值**（状态空间 = 膜电位 × tick）。只在 `0` 初值上比对会漏掉
+/// 「静默时等价、被激励时不同」的突触改动。
+///
+/// 状态数（`(2·max_potential+1)^n × inputs.len()`）超过 1M 时返回错误，
+/// 不静默给出「等价」的假结论。
+pub fn first_divergence(
+    left: &Lif,
+    right: &Lif,
+    inputs: &[Vec<i32>],
+    ticks: usize,
+    max_potential: i32,
+) -> Result<Option<(Vec<i32>, Vec<i32>)>> {
+    if left.n != right.n {
+        return Err(Error::Shape {
+            what: "n",
+            expected: left.n,
+            got: right.n,
+        });
+    }
+    let max_potential = max_potential.max(0);
+    let width = (2 * max_potential + 1) as u64;
+    let states = width
+        .checked_pow(u32::try_from(left.n).unwrap_or(u32::MAX))
+        .filter(|&states| states.saturating_mul(inputs.len() as u64) <= 1_000_000);
+    let Some(states) = states else {
+        return Err(Error::Wire(
+            "状态空间超过 1M（膜电位初值 × 输入），拒绝穷举".into(),
+        ));
+    };
+    for input in inputs {
+        if input.len() != left.n {
+            return Err(Error::Shape {
+                what: "input",
+                expected: left.n,
+                got: input.len(),
+            });
+        }
+        let mut initial = vec![-max_potential; left.n];
+        for _ in 0..states {
+            if left.run_from(&initial, input, ticks) != right.run_from(&initial, input, ticks) {
+                return Ok(Some((initial, input.clone())));
+            }
+            // 混合进制递增：最后一位最快
+            for slot in &mut initial {
+                *slot += 1;
+                if *slot > max_potential {
+                    *slot = -max_potential;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// 轨迹键：(净脉冲, 首次发放)。
