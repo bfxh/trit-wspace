@@ -729,6 +729,16 @@ fn main() {
 
                 // dKL/dlogits_s = p_s - p_t
                 let dlogits: Vec<f32> = p_s.iter().zip(&p_t).map(|(ps, pt)| ps - pt).collect();
+                // 诊断：软目标 vs 硬目标的梯度范数（只打一次）
+                if step == 0 && t == 1 {
+                    let soft_l1: f32 = dlogits.iter().map(|x| x.abs()).sum();
+                    let (_, hard_dlogits) = Lm::softmax_loss(&logits, seq[t]);
+                    let hard_l1: f32 = hard_dlogits.iter().map(|x| x.abs()).sum();
+                    println!(
+                        "  [诊断] 软目标 dlogits L1={soft_l1:.6}｜硬目标 L1={hard_l1:.6}｜比值 {:.2}",
+                        soft_l1 / hard_l1.max(1e-9)
+                    );
+                }
                 let w1_q = &student.w1_q;
                 let w2_q = &student.w2_q;
                 for row in 0..v {
