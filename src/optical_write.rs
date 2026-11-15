@@ -171,7 +171,8 @@ mod tests {
     /// `CUTOFF` 与 `PHASE_NEG` 在模块间一致（避免两处常量漂移）。
     #[test]
     fn constants_are_consistent() {
-        assert!(CUTOFF > 0.0);
+        // 编译期断言：CUTOFF 必须为正（clippy::assertions_on_constants 要求 const block）。
+        const { assert!(CUTOFF > 0.0) };
         assert!((PHASE_NEG - std::f64::consts::PI).abs() < 1e-12);
     }
 
