@@ -36,8 +36,8 @@ use trit_wspace::voice::{Brief, audit, describe};
 const W: usize = 32;
 const D: usize = 24;
 const H: usize = 64;
-const STEPS: usize = 3000;
-const LR: f32 = 0.02;
+const STEPS: usize = 20000;
+const LR: f32 = 0.01;
 const MAX_GEN: usize = 40;
 const VALID: usize = 500;
 
@@ -216,7 +216,7 @@ impl Attn {
             wk: scale(D * D),
             wv: scale(D * D),
             w1: scale(H * D),
-            b1: vec![0.0; H],
+            b1: vec![1.0; H],
             w2: scale(v * H),
             b2: vec![0.0; v],
         }
@@ -485,6 +485,15 @@ impl Attn {
                 plus.loss_of(ids),
                 minus.loss_of(ids),
                 g.emb[index]
+            );
+            let cache = self.forward(ids);
+            let v0: f32 = cache.v[0].iter().map(|x| x.abs()).sum();
+            let ctx1: f32 = cache.ctx[1].iter().map(|x| x.abs()).sum();
+            let r1: f32 = cache.r[1].iter().map(|x| x.abs()).sum();
+            let h1: f32 = cache.h[1].iter().map(|x| x.abs()).sum();
+            println!(
+                "  [gdbg2] attn[1][0]={:.6} |v0|={:.6} |ctx1|={:.6} |r1|={:.6} |h1|={:.6}",
+                cache.attn[1][0], v0, ctx1, r1, h1
             );
         }
         vec![
