@@ -3,15 +3,29 @@
 //! 覆盖：编码往返、正 scale 不改行为、Patch+Journal 逐位回滚、repair 零失配、
 //! 领域窗口公式、SNN 轨迹确定性、序列级 `max_run`。
 
+use trit_wspace::agree;
+use trit_wspace::audit::AuditLog;
 use trit_wspace::codec::{checksum, from_wsp, to_wsp};
+use trit_wspace::cost;
 use trit_wspace::domain;
 use trit_wspace::edit::{Edit, Patch};
+use trit_wspace::fingerprint;
+use trit_wspace::from_wsp2;
+use trit_wspace::from_wsp3;
+use trit_wspace::from_wsp4;
+use trit_wspace::inventory;
+use trit_wspace::merge;
 use trit_wspace::net::{Layer, Net};
 use trit_wspace::oracle::{Behavior, Oracle};
+use trit_wspace::program::{Program, Script, ScriptReport};
 use trit_wspace::repair::{RepairOptions, repair};
+use trit_wspace::shard::ShardedLog;
 use trit_wspace::snn::{Lif, enumerate_dedup};
+use trit_wspace::to_wsp2;
+use trit_wspace::to_wsp3;
+use trit_wspace::to_wsp4;
 use trit_wspace::trit::Trit;
-use trit_wspace::{from_wsp2, from_wsp3, from_wsp4, to_wsp2, to_wsp3, to_wsp4};
+use trit_wspace::wsp4;
 
 fn and_oracle(n: usize) -> Oracle {
     Oracle::boolean_trit(n, |x| {
@@ -752,4 +766,364 @@ fn repair_respects_max_edits_and_verifies() {
     let mut fixed = broken.clone();
     found.patch.apply(&mut fixed).expect("apply");
     assert!(oracle.exact(&fixed).expect("exact"));
+}
+
+// ===== 第九批：program / script 的后置条件与回滚 =====
+
+/// 41. 前置不成立：补丁不应用，工件不动。
+#[test]
+fn program_skips_when_before_not_met() {
+    let net = and_net(2);
+    let oracle = and_oracle(2);
+    let impossible = Behavior::from_outputs(vec![vec![Trit::Zero]; oracle.len()]);
+    let patch = Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 0,
+        col: 0,
+        to: Trit::Neg,
+    }]);
+    let mut work = net.clone();
+    let report = Program::new("noop", patch)
+        .require_before(impossible)
+        .run(&mut work, &oracle)
+        .expect("run");
+    assert!(!report.applied, "前置不成立不得应用");
+    assert!(!report.before_ok);
+    assert_eq!(report.final_signature, report.before_signature);
+    assert_eq!(checksum(&work), checksum(&net), "前置不成立不得改工件");
+}
+
+/// 42. 后置不成立：先应用，再整批回滚，最终逐位回到起点。
+#[test]
+fn program_rolls_back_when_after_fails() {
+    let net = and_net(2);
+    let oracle = and_oracle(2);
+    let before = Behavior::of(&net, &oracle).expect("behavior");
+    let patch = Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 0,
+        col: 0,
+        to: Trit::Neg,
+    }]);
+    let mut work = net.clone();
+    let report = Program::new("bad", patch)
+        .require_before(before.clone())
+        .require_after(before)
+        .run(&mut work, &oracle)
+        .expect("run");
+    assert!(report.applied);
+    assert!(report.rolled_back, "后置不成立应回滚");
+    assert!(!report.after_ok);
+    assert_eq!(report.final_signature, report.before_signature);
+    assert_ne!(
+        report.changed_signature, report.before_signature,
+        "中间态确实变过"
+    );
+    assert_eq!(checksum(&work), checksum(&net), "回滚必须逐位还原");
+}
+
+/// 43. 后置成立：补丁留下，最终指纹 = 应用后指纹。
+#[test]
+fn program_applies_when_postcondition_holds() {
+    let oracle = and_oracle(2);
+    let good = and_net(2);
+    let want = Behavior::of(&good, &oracle).expect("behavior");
+    let mut broken = good.clone();
+    Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 0,
+        col: 0,
+        to: Trit::Neg,
+    }])
+    .apply(&mut broken)
+    .expect("break");
+    let fix = Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 0,
+        col: 0,
+        to: Trit::Pos,
+    }]);
+    let report = Program::new("fix", fix)
+        .require_after(want)
+        .run(&mut broken, &oracle)
+        .expect("run");
+    assert!(report.applied && !report.rolled_back && report.after_ok);
+    assert_eq!(report.final_signature, report.changed_signature);
+    assert!(oracle.exact(&broken).expect("exact"), "修好后应零失配");
+}
+
+/// 44. 原子序列：后半段失败 → 整段恢复原样（前半段的改动也要撤）。
+#[test]
+fn script_atomic_sequence_rolls_back_on_failure() {
+    let net = and_net(2);
+    let oracle = and_oracle(2);
+    let current = Behavior::of(&net, &oracle).expect("behavior");
+    let mut work = net.clone();
+    let scale = Script::step(Program::new(
+        "scale",
+        Patch::new(vec![Edit::SetScale {
+            layer: 0,
+            row: 0,
+            to: 2.0,
+        }]),
+    ));
+    let bad = Script::step(
+        Program::new(
+            "bad",
+            Patch::new(vec![Edit::SetTrit {
+                layer: 0,
+                row: 0,
+                col: 0,
+                to: Trit::Neg,
+            }]),
+        )
+        .require_after(current),
+    );
+    let report = Script::sequence("atomic", vec![scale, bad])
+        .run(&mut work, &oracle)
+        .expect("run");
+    assert!(report.failed(), "后置不满足的步骤应让序列失败");
+    assert_eq!(
+        work.layer(0).expect("layer").scale(0),
+        Some(1.0),
+        "首步也要撤"
+    );
+    assert_eq!(checksum(&work), checksum(&net), "原子序列失败应整体恢复");
+}
+
+/// 45. `when` 按当前行为选分支：行为相等走 `then`。
+#[test]
+fn script_when_selects_matching_branch() {
+    let net = and_net(2);
+    let oracle = and_oracle(2);
+    let current = Behavior::of(&net, &oracle).expect("behavior");
+    let then_step = Script::step(Program::new(
+        "then",
+        Patch::new(vec![Edit::SetScale {
+            layer: 0,
+            row: 0,
+            to: 2.0,
+        }]),
+    ));
+    let else_step = Script::step(Program::new(
+        "else",
+        Patch::new(vec![Edit::SetScale {
+            layer: 0,
+            row: 0,
+            to: 4.0,
+        }]),
+    ));
+    let script = Script::when("branch", current, then_step, Some(else_step));
+    let mut work = net.clone();
+    let report = script.run(&mut work, &oracle).expect("run");
+    match &report {
+        ScriptReport::When {
+            matched, chosen, ..
+        } => {
+            assert!(*matched, "行为相等应走 then");
+            assert!(chosen.is_some());
+        }
+        other => panic!("应是 When 报告：{other:?}"),
+    }
+    assert!(!report.failed());
+    assert_eq!(
+        work.layer(0).expect("layer").scale(0),
+        Some(2.0),
+        "应执行 then 分支"
+    );
+}
+
+// ===== 第十批：指纹 / 成本 / 清单 / 体积 =====
+
+/// 46. 指纹：干净工件全匹配；改动后摘要与失配样本都变。
+#[test]
+fn fingerprint_detects_drift() {
+    let net = and_net(3);
+    let oracle = and_oracle(3);
+    let fp = fingerprint::emit(&net, &oracle).expect("emit");
+    let clean = fingerprint::check(&net, &oracle, &fp, 8).expect("check");
+    assert_eq!(clean.samples, fp.samples);
+    assert_eq!(clean.matched, fp.samples);
+    assert!(clean.mismatched.is_empty());
+    assert!(clean.digest_match);
+
+    let mut drifted = net.clone();
+    Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 0,
+        col: 0,
+        to: Trit::Neg,
+    }])
+    .apply(&mut drifted)
+    .expect("drift");
+    let dirty = fingerprint::check(&drifted, &oracle, &fp, 8).expect("check");
+    assert!(!dirty.digest_match, "摘要必须变");
+    assert!(!dirty.mismatched.is_empty(), "必须列出失配样本");
+    assert!(dirty.matched < fp.samples);
+}
+
+/// 47. 成本报告自洽：样本数、total/max/mean 的关系、top 截断。
+#[test]
+fn cost_report_is_self_consistent() {
+    let net = and_net(3);
+    let oracle = and_oracle(3); // 8 个样本
+    let report = cost::cost(&net, &oracle, 3).expect("cost");
+    assert_eq!(report.samples, 8);
+    assert!(report.total > 0);
+    assert!(report.max <= report.total);
+    assert!(report.top.len() <= 3);
+    let mean = report.total as f64 / report.samples as f64;
+    assert!(
+        (report.mean - mean).abs() < 1e-9,
+        "mean 应等于 total/samples"
+    );
+}
+
+/// 48. 组件清单与手工计数一致（含死行统计）。
+#[test]
+fn inventory_counts_structure() {
+    let net = two_layer(); // arch [2, 2, 1]
+    let inv = inventory::inventory(&net);
+    assert_eq!(inv.arch, vec![2, 2, 1]);
+    assert_eq!(inv.layers.len(), 2);
+    assert_eq!(inv.neurons, 3, "2 + 1 个神经元");
+    assert_eq!(inv.trits, 4 + 2, "隐藏层 4 + 输出层 2");
+    assert_eq!(inv.bias, 2 + 1);
+    assert_eq!(inv.zero_rows, 0, "two_layer 没有死行");
+}
+
+/// 49. 体积测量与两个编码器的实际输出一致。
+#[test]
+fn agree_measure_matches_codec_sizes() {
+    let net = two_layer();
+    let size = agree::measure(&net).expect("measure");
+    assert_eq!(size.trits, 6 + 3, "权重 6 + bias 3");
+    assert_eq!(size.wsp1, to_wsp(&net).len());
+    assert_eq!(size.wsp2, to_wsp2(&net).expect("wsp2").len());
+}
+
+// ===== 第十一批：审计日志与分片 =====
+
+/// 两条记录的审计日志（第一条逐点改，第二条改偏置）。
+fn audit_two_entries() -> AuditLog {
+    let net = and_net(2);
+    let mut log = AuditLog::new();
+    let mut first = net.clone();
+    let p1 = Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 0,
+        col: 0,
+        to: Trit::Neg,
+    }]);
+    p1.apply(&mut first).expect("apply");
+    log.record("step-one", &net, &first, p1, true, false)
+        .expect("record");
+    let mut second = first.clone();
+    let p2 = Patch::new(vec![Edit::SetBias {
+        layer: 0,
+        row: 0,
+        to: Trit::Zero,
+    }]);
+    p2.apply(&mut second).expect("apply");
+    log.record("step-two", &first, &second, p2, true, false)
+        .expect("record");
+    log
+}
+
+/// 50. 审计重放必须逐条复现，最终工件与记录时的 after 一致。
+#[test]
+fn audit_replay_reproduces_final_artifact() {
+    let original = and_net(2);
+    let mut after = original.clone();
+    let patch = Patch::new(vec![Edit::SetTrit {
+        layer: 0,
+        row: 0,
+        col: 0,
+        to: Trit::Neg,
+    }]);
+    patch.apply(&mut after).expect("apply");
+    let mut log = AuditLog::new();
+    log.record("edit", &original, &after, patch, true, false)
+        .expect("record");
+    log.verify_chain().expect("chain");
+    let (report, replayed) = log.replay_net(&original).expect("replay");
+    assert_eq!(report.entries, 1);
+    assert_eq!(report.applied, 1);
+    assert_eq!(checksum(&replayed), checksum(&after), "重放应复现最终工件");
+}
+
+/// 51. JSONL 往返：条数、链头、哈希链都要保住。
+#[test]
+fn audit_jsonl_roundtrip_preserves_chain() {
+    let log = audit_two_entries();
+    log.verify_chain().expect("chain");
+    let text = log.to_jsonl();
+    let back = AuditLog::from_jsonl(&text).expect("from_jsonl");
+    assert_eq!(back.len(), log.len());
+    assert_eq!(back.head(), log.head());
+    back.verify_chain().expect("链头一致后仍须可验");
+}
+
+/// 52. 篡改任一字段 → 哈希链必须断开（这是审计的整个价值）。
+#[test]
+fn audit_tampered_jsonl_breaks_chain() {
+    let log = audit_two_entries();
+    let text = log.to_jsonl();
+    let tampered = text.replacen("step-one", "step-evil", 1);
+    assert_ne!(tampered, text);
+    let back = AuditLog::from_jsonl(&tampered).expect("parse");
+    assert!(back.verify_chain().is_err(), "篡改内容必须让哈希链断开");
+}
+
+/// 53. 分片往返：片数、链与重放结果都不变。
+#[test]
+fn shard_roundtrip_preserves_replay() {
+    let original = and_net(2);
+    let log = audit_two_entries();
+    let (_, expected) = log.replay_net(&original).expect("replay");
+    let sharded = log.clone().into_shards(1).expect("into_shards");
+    assert_eq!(sharded.shard_count(), 2, "2 条记录按每片 1 条应成 2 片");
+    let texts = sharded.to_texts();
+    let back = ShardedLog::from_texts(&texts).expect("from_texts");
+    assert_eq!(back.shard_count(), sharded.shard_count());
+    back.verify_chain().expect("chain");
+    let (_, replayed) = back.replay_net(&original).expect("replay");
+    assert_eq!(checksum(&replayed), checksum(&expected), "分片重放等价");
+}
+
+// ===== 第十二批：合并对称性与 WSP4 码流 =====
+
+/// 54. 对齐消掉隐藏单元置换；先对齐再投票应还原原模型。
+#[test]
+fn merge_align_restores_permuted_model() {
+    let reference = two_layer();
+    let permuted = reference.permute_rows(0, &[1, 0]).expect("permute");
+    let aligned = merge::align(&reference, &permuted).expect("align");
+    assert_eq!(aligned, reference, "对齐应消掉隐藏单元置换");
+    let merged = merge::merge_aligned(&reference, &permuted).expect("merge");
+    assert_eq!(merged, reference, "先对齐再投票应还原原模型");
+}
+
+/// 55. huffman 编解码往返，含空输入。
+#[test]
+fn wsp4_huffman_roundtrip() {
+    let data: Vec<u8> = (0..128u32).map(|i| ((i * 7) % 11) as u8).collect();
+    let encoded = wsp4::huffman_encode(&data).expect("encode");
+    let decoded = wsp4::huffman_decode(&encoded, data.len()).expect("decode");
+    assert_eq!(decoded, data);
+
+    let empty = wsp4::huffman_encode(&[]).expect("empty");
+    let decoded_empty = wsp4::huffman_decode(&empty, 0).expect("decode empty");
+    assert!(decoded_empty.is_empty());
+}
+
+/// 56. `decode_auto` 按 magic 认出三种格式。
+#[test]
+fn wsp4_auto_decode_recognizes_each_format() {
+    let net = two_layer();
+    for format in ["wsp2", "wsp3", "wsp4"] {
+        let bytes = wsp4::encode(&net, format).expect("encode");
+        let back = wsp4::decode_auto(&bytes).expect("decode_auto");
+        assert_eq!(back, net, "format={format} 应被自动识别");
+    }
 }
