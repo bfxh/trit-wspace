@@ -52,9 +52,17 @@
 //! 两样都没有就歇着（不瞎忙）。而「什么时候算够」是人给的三条先验参数——
 //! 参见 `crate::motive` 的 `OBSERVE_DISCOUNT` / `OBSERVE_COST` / `SPEAK_COST`。
 //!
+//! ## 读懂：从行为反推感受
+//!
+//! [`Cycle::step_reading`] 不再接收 `sense`——它用 [`Reader`] 从观测里反推感受，
+//! 并带回一个置信度。读法是 [`Cycle::teach`] 教出来的：**不教，它就读不出来**。
+//!
+//! 读不准的位数会折算进 [`Cycle::view`] 的盲区，所以「我读不准」直接变成
+//! 「我该再看一眼」——不需要另造一套机制。（至此第二步与第三步是同一件事的两面。）
+//!
 //! 边界：这是一次**运行**，不是一个人。它串起了五个子系统并给出可复算的读数，
 //! 不产生主观体验；能说「我没想到会这样」，说不出「我知道为什么会这样」；
-//! 能自己决定做什么，不能自己决定要什么。
+//! 能自己决定做什么，不能自己决定要什么；能读懂被教过的感受，读不懂没人教过的。
 
 use std::collections::HashSet;
 
@@ -64,6 +72,7 @@ use crate::error::{Error, Result};
 use crate::memory::Memory;
 use crate::motive::{self, Action, Proposal, View, World};
 use crate::predict::{Predictor, Surprise};
+use crate::reader::{Reader, Reading};
 use crate::self_model::SelfModel;
 use crate::snn::{Lif, SpikeTrace};
 use crate::taxonomy::{self, LabelQuality};
@@ -149,7 +158,9 @@ pub struct Cycle {
     self_model: SelfModel,
     lif: Lif,
     predictor: Predictor,
+    reader: Reader,
     last_surprise: Surprise,
+    last_reading: Option<Reading>,
     last_truth: Option<Vec<Trit>>,
     observed: Vec<(Vec<Trit>, usize)>,
     ticks: usize,
@@ -173,7 +184,9 @@ impl Cycle {
             self_model: SelfModel::new(ASSERTIONS)?,
             lif: all_excitatory(ASSERTIONS, 3)?,
             predictor: Predictor::new(ASSERTIONS)?,
+            reader: Reader::new(width)?,
             last_surprise: Surprise::default(),
+            last_reading: None,
             last_truth: None,
             observed: Vec::new(),
             ticks: 0,
@@ -286,6 +299,36 @@ impl Cycle {
         &self.predictor
     }
 
+    /// 读法（它学到的「什么样子对应什么感受」）。
+    #[must_use]
+    pub fn reader(&self) -> &Reader {
+        &self.reader
+    }
+
+    /// 教它一次：「这种样子，是这种感受」。
+    ///
+    /// 没有这一步它就永远读不出来——读懂是学来的，不是天生的。
+    pub fn teach(&mut self, sense: Affect, observation: &[Trit]) -> Result<()> {
+        self.reader.teach(observation, &sense)
+    }
+
+    /// 上一次读出来的结果（还没读过就是 `None`）。
+    #[must_use]
+    pub fn last_reading(&self) -> Option<Reading> {
+        self.last_reading
+    }
+
+    /// **自己读懂这一拍**：从观测反推感受，再走一拍。
+    ///
+    /// 返回读法和那一拍的读数，调用方能看见「它读成了什么、有多确定」。
+    /// 读不准的位数会进入 [`Cycle::view`] 的盲区，于是它更倾向于再去看一眼。
+    pub fn step_reading(&mut self, observation: &[Trit], label: usize) -> Result<(Step, Reading)> {
+        let reading = self.reader.read(observation)?;
+        self.last_reading = Some(reading);
+        let step = self.step(reading.affect, observation, label)?;
+        Ok((step, reading))
+    }
+
     /// 决策所需的状态视图。
     ///
     /// 还没有任何实测值时，`blind` 报满（它对下一拍确实一无所知）、
@@ -293,9 +336,10 @@ impl Cycle {
     #[must_use]
     pub fn view(&self) -> View {
         let has_truth = self.last_truth.is_some();
+        let reading_uncertainty = self.last_reading.map_or(0, |reading| reading.uncertainty());
         View {
             blind: if has_truth {
-                self.last_surprise.blind
+                (self.last_surprise.blind + reading_uncertainty).min(ASSERTIONS)
             } else {
                 ASSERTIONS
             },

@@ -109,6 +109,7 @@ pub mod probe;
 pub mod program;
 pub mod project;
 pub mod rank_one;
+pub mod reader;
 pub mod rebase;
 pub mod render;
 pub mod repair;

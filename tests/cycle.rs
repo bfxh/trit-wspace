@@ -378,3 +378,87 @@ fn resting_changes_nothing() {
     assert_eq!(cycle.memory().stored(), stored);
     assert_eq!(cycle.self_model().bits(), claims);
 }
+
+/// 二十二. 没教过就读不出来：`step_reading` 会带回一个「我不知道」。
+#[test]
+fn no_teaching_means_no_reading() {
+    let mut cycle = Cycle::new(4).expect("new");
+    let (_, reading) = cycle.step_reading(A1, 0).expect("step_reading");
+    assert!(!reading.known);
+    assert_eq!(reading.candidates, 0);
+    assert_eq!(reading.verdict(), "读不出来（还没被教过）");
+}
+
+/// 二十三. 读出来的感受直接进实测断言的前三位——不是外面传的。
+#[test]
+fn step_reading_uses_the_read_affect() {
+    let mut cycle = Cycle::new(4).expect("new");
+    cycle.teach(Affect::new(P, Z, N), A1).expect("teach");
+    let (step, reading) = cycle.step_reading(A1, 0).expect("step_reading");
+    assert_eq!(reading.affect, Affect::new(P, Z, N));
+    assert_eq!(step.affect, Affect::new(P, Z, N));
+    assert_eq!(step.truth[..3], [P, Z, N], "实测前三位就是读出来的感受");
+}
+
+/// 二十四. **读不准会加宽盲区**：没教过时三位不确定进入 `view().blind`。
+#[test]
+fn unread_affect_widens_the_blind_spot() {
+    // 没教过：读不出来，三位不确定
+    let mut ignorant = Cycle::new(4).expect("new");
+    for _ in 0..4 {
+        ignorant.step_reading(A1, 0).expect("step_reading");
+    }
+    assert!(!ignorant.last_reading().expect("读过").known);
+    assert_eq!(ignorant.view().blind, 3, "预测盲区 0 + 读不准 3");
+
+    // 教过两种差别大的感受：读得准，盲区归零
+    let mut taught = Cycle::new(4).expect("new");
+    taught.teach(Affect::new(P, Z, N), A1).expect("teach A");
+    taught.teach(Affect::new(N, P, P), B1).expect("teach B");
+    for _ in 0..4 {
+        taught.step_reading(A1, 0).expect("step_reading");
+    }
+    assert_eq!(taught.last_reading().expect("读过").uncertainty(), 0);
+    assert_eq!(taught.view().blind, 0, "读得准，盲区归零");
+}
+
+/// 二十五. **读不准 → 再看一眼**：第二步与第三步在这里接上。
+///
+/// 把自我描述补完之后，「补自己」不再是选项；此时读不准的三位盲区把它推向
+/// `Observe`。教过之后读得准，盲区归零，它才歇着。
+#[test]
+fn unreadable_reading_makes_it_look_again() {
+    let mut ignorant = Cycle::new(4).expect("new");
+    for _ in 0..4 {
+        ignorant.step_reading(A1, 0).expect("step_reading");
+    }
+    let (step, _) = ignorant.step_reading(A1, 0).expect("step_reading");
+    // 读不出来时，连「实测」的前三位都是 Zero——它对自己的感受是空的
+    assert_eq!(step.truth[..3], [Trit::Zero; 3]);
+    ignorant.commit(&step.correction).expect("commit");
+    // 照实测补不上这三位（实测本身是空的），只能手动压掉「说话」这个选项
+    for index in 0..ASSERTIONS {
+        if ignorant.self_model().bit(index) == Some(Trit::Zero) {
+            ignorant.claim(index, Trit::Pos).expect("claim");
+        }
+    }
+    assert_eq!(ignorant.self_model().ignorance(), 0, "人为压掉「说话」选项");
+    assert_eq!(ignorant.view().blind, 3, "但读不准仍留三位盲区");
+    assert_eq!(
+        ignorant.choose().action,
+        Action::Observe,
+        "读不准就该再去看一眼"
+    );
+
+    let mut taught = Cycle::new(4).expect("new");
+    taught.teach(Affect::new(P, P, N), A1).expect("teach A");
+    taught.teach(Affect::new(N, P, P), B1).expect("teach B");
+    for _ in 0..4 {
+        taught.step_reading(A1, 0).expect("step_reading");
+    }
+    let (step, _) = taught.step_reading(A1, 0).expect("step_reading");
+    taught.commit(&step.correction).expect("commit");
+    assert_eq!(taught.self_model().ignorance(), 0);
+    assert_eq!(taught.view().blind, 0, "读得准就没有盲区");
+    assert_eq!(taught.choose().action, Action::Reflect, "于是它歇着");
+}
