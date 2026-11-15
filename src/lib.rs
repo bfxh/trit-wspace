@@ -109,6 +109,7 @@ pub mod repair;
 pub mod safetensors;
 pub mod scale;
 pub mod scan;
+pub mod semantic_tiers;
 pub mod sequence;
 pub mod shard;
 pub mod snn;

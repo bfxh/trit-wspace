@@ -1177,6 +1177,20 @@ fn mismatch_report(
         strict - mid_involved,
         strict - either
     );
+    // 编码合法化（clamp）：把任意输出映射到最近合法档，看那 3 个越界编码能否清掉
+    let mut clamped = 0usize;
+    for (input, (tier, _item)) in features.iter().zip(selected.iter()) {
+        let left = dot(&weights[..cols], input) + bias[0];
+        let right = dot(&weights[cols..], input) + bias[1];
+        let predicted = trit_wspace::semantic_tiers::legalize([sign_of(left), sign_of(right)]);
+        if predicted != *tier {
+            clamped += 1;
+        }
+    }
+    println!(
+        "编码合法化（clamp）后失配：{clamped}/{} 个样本（原严格失配 {strict}）",
+        features.len()
+    );
 }
 
 fn run_trained(
