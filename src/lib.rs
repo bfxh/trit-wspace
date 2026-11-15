@@ -66,6 +66,7 @@ pub mod dare;
 pub mod delta;
 pub mod diagnose;
 pub mod distribution;
+pub mod domain;
 pub mod edit;
 pub mod error;
 pub mod exhaustive;
