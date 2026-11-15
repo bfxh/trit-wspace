@@ -121,6 +121,7 @@ pub mod stats;
 pub mod stdp;
 pub mod task;
 pub mod task_merge;
+pub mod taxonomy;
 pub mod teacher_f32;
 pub mod trace;
 pub mod training;
