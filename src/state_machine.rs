@@ -194,3 +194,86 @@ pub fn all_sequences(len: usize) -> Vec<Vec<usize>> {
     }
     out
 }
+/// 承重图谱：逐条转换判定「改它是否改变 trace 行为」。
+///
+/// 返回 `((state, input), 是否承重)`；「承重」= 改这一条会让验证集上至少一条
+/// trace 变化。注意**承重性是相对于验证集而言的**（`docs/STATE-MACHINE.md` §3.1）。
+#[must_use]
+pub fn load_bearing_map(
+    machine: &Machine,
+    start: usize,
+    sequences: &[Vec<usize>],
+) -> Vec<((usize, usize), bool)> {
+    let baseline = machine.trace_behavior(start, sequences);
+    let mut out = Vec::with_capacity(STATES * INPUTS);
+    for state in 0..STATES {
+        for input in 0..INPUTS {
+            let mut tampered = machine.clone();
+            tampered.next[state][input] = (machine.step(state, input) + 1) % STATES;
+            let loaded = tampered.trace_behavior(start, sequences) != baseline;
+            out.push(((state, input), loaded));
+        }
+    }
+    out
+}
+
+/// 验证集变更导致的承重变化。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerifyShift {
+    /// 变严：原本非承重 → 现在承重。
+    pub tightened: Vec<(usize, usize)>,
+    /// 变松：原本承重 → 现在非承重（危险：真问题变得无关紧要）。
+    pub loosened: Vec<(usize, usize)>,
+}
+
+impl VerifyShift {
+    /// 是否只有变严、没有变松（可安全采纳）。
+    #[must_use]
+    pub fn is_safe(&self) -> bool {
+        self.loosened.is_empty()
+    }
+}
+
+/// 比较两个验证集下的承重图谱。
+#[must_use]
+pub fn verify_shift(
+    machine: &Machine,
+    start: usize,
+    old: &[Vec<usize>],
+    new: &[Vec<usize>],
+) -> VerifyShift {
+    let before = load_bearing_map(machine, start, old);
+    let after = load_bearing_map(machine, start, new);
+    let mut shift = VerifyShift::default();
+    for ((object, was), (_, now)) in before.iter().zip(&after) {
+        match (was, now) {
+            (false, true) => shift.tightened.push(*object),
+            (true, false) => shift.loosened.push(*object),
+            _ => {}
+        }
+    }
+    shift
+}
+
+/// 新验证集是否是旧验证集的**真超集**（「只能变严」的可执行判据）。
+///
+/// 相同集合返回 `false`——既没变严也没变松，不需要审。
+#[must_use]
+pub fn is_stricter(old: &[Vec<usize>], new: &[Vec<usize>]) -> bool {
+    // 「变严」= 新集包含旧集的全部元素（old 是 new 的子集），且严格更大。
+    let widened: std::collections::HashSet<&Vec<usize>> = new.iter().collect();
+    new.len() > old.len() && old.iter().all(|sequence| widened.contains(sequence))
+}
+/// 所有长度 `1..=len` 的输入序列（**累积**，用于「变严」的验证集）。
+///
+/// 注意与 [`all_sequences`] 的区别：后者只给「恰好长度 `len`」的那一批，
+/// 两批**互不相交**，所以「长度 3 → 4」不是超集关系——那是两套不同的验证集，
+/// 不是「变严」。真正的变严必须是累积的。
+#[must_use]
+pub fn all_sequences_up_to(len: usize) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    for current in 1..=len {
+        out.extend(all_sequences(current));
+    }
+    out
+}

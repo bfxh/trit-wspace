@@ -1,7 +1,10 @@
 //! 有限状态机的编码性质测试。
 
 use trit_wspace::Trit;
-use trit_wspace::state_machine::{ALPHABET, INPUTS, Machine, STATES, all_sequences, one_hot};
+use trit_wspace::state_machine::{
+    ALPHABET, INPUTS, Machine, STATES, all_sequences, all_sequences_up_to, is_stricter,
+    load_bearing_map, one_hot, verify_shift,
+};
 
 /// 1. 状态机是确定性的：同输入同轨迹。
 #[test]
@@ -133,4 +136,99 @@ fn one_hot_is_single_pos() {
         assert_eq!(row.iter().filter(|trit| **trit == Trit::Pos).count(), 1);
         assert_eq!(row[state], Trit::Pos);
     }
+}
+
+// ==== §7 验证集编辑：承重图谱 / 变更报告 / 「只能变严」====
+
+/// 25. 承重图谱覆盖全部转换（15 条）。
+#[test]
+fn load_bearing_map_covers_all_transitions() {
+    let machine = Machine::vending();
+    let map = load_bearing_map(&machine, 0, &all_sequences(3));
+    assert_eq!(map.len(), STATES * INPUTS);
+}
+
+/// 26. 长度 3：12 条承重、3 条非承重。
+#[test]
+fn length3_has_three_inert() {
+    let machine = Machine::vending();
+    let map = load_bearing_map(&machine, 0, &all_sequences(3));
+    let loaded = map.iter().filter(|(_, loaded)| *loaded).count();
+    assert_eq!(loaded, 12, "长度 3 应该有 12 条承重");
+}
+
+/// 27. 长度 4：15 条全部承重。
+#[test]
+fn length4_is_fully_loaded() {
+    let machine = Machine::vending();
+    let map = load_bearing_map(&machine, 0, &all_sequences(4));
+    assert!(map.iter().all(|(_, loaded)| *loaded), "长度 4 应全部承重");
+}
+
+/// 28. 非承重的那三条恰好是状态 3（出货态）的三条。
+#[test]
+fn inert_transitions_are_all_state3() {
+    let machine = Machine::vending();
+    let map = load_bearing_map(&machine, 0, &all_sequences(3));
+    let inert: Vec<(usize, usize)> = map
+        .iter()
+        .filter(|(_, loaded)| !*loaded)
+        .map(|(key, _)| *key)
+        .collect();
+    assert_eq!(inert.len(), 3);
+    assert!(
+        inert.iter().all(|(state, _)| *state == 3),
+        "非承重的应该全是状态 3 的转换：{inert:?}"
+    );
+}
+
+/// 29. 3 → 4 只变严：tightened 3 条、loosened 0 条、is_safe。
+#[test]
+fn shift_from_3_to_4_tightens_only() {
+    let machine = Machine::vending();
+    let shift = verify_shift(
+        &machine,
+        0,
+        &all_sequences_up_to(3),
+        &all_sequences_up_to(4),
+    );
+    assert_eq!(shift.tightened.len(), 3);
+    assert!(shift.loosened.is_empty());
+    assert!(shift.is_safe(), "只变严应判为安全");
+}
+
+/// 30. 4 → 3 变松：tightened 0 条、loosened 3 条、is_safe 为 false。
+#[test]
+fn shift_from_4_to_3_loosens_and_is_unsafe() {
+    let machine = Machine::vending();
+    let shift = verify_shift(
+        &machine,
+        0,
+        &all_sequences_up_to(4),
+        &all_sequences_up_to(3),
+    );
+    assert!(shift.tightened.is_empty());
+    assert_eq!(shift.loosened.len(), 3);
+    assert!(!shift.is_safe(), "变松必须被判为不安全");
+}
+
+/// 31. `is_stricter` 只认真超集；相同集合不算变严。
+#[test]
+fn is_stricter_detects_proper_superset() {
+    let three = all_sequences_up_to(3);
+    let four = all_sequences_up_to(4);
+    assert!(is_stricter(&three, &four), "4 步覆盖 3 步，应变严");
+    assert!(!is_stricter(&four, &three), "3 步是变松");
+    assert!(!is_stricter(&three, &three), "相同集合不算变严");
+}
+
+/// 32. 承重图谱确定性：同一输入两次结果逐项相同。
+#[test]
+fn load_bearing_map_is_deterministic() {
+    let machine = Machine::vending();
+    let sequences = all_sequences(3);
+    assert_eq!(
+        load_bearing_map(&machine, 0, &sequences),
+        load_bearing_map(&machine, 0, &sequences)
+    );
 }

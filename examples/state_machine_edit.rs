@@ -10,7 +10,10 @@ use trit_wspace::grouped_repair;
 use trit_wspace::net::Layer;
 use trit_wspace::oracle::Oracle;
 use trit_wspace::repair::{RepairOptions, repair};
-use trit_wspace::state_machine::{ALPHABET, INPUTS, Machine, STATES, all_sequences};
+use trit_wspace::state_machine::{
+    ALPHABET, INPUTS, Machine, STATES, all_sequences, all_sequences_up_to, is_stricter,
+    verify_shift,
+};
 
 fn main() {
     let machine = Machine::vending();
@@ -152,6 +155,38 @@ fn main() {
             ),
         }
     }
+    // §7 验证集编辑：变严允许、变松拒绝
+    println!("\n=== 验证集编辑（§7）===");
+    let up3 = all_sequences_up_to(3);
+    let up4 = all_sequences_up_to(4);
+    let tighten = verify_shift(&machine, 0, &up3, &up4);
+    let loosen = verify_shift(&machine, 0, &up4, &up3);
+    println!(
+        "≤3 → ≤4（{} → {} 条）：变严 {} 条、变松 {} 条、is_safe = {}",
+        up3.len(),
+        up4.len(),
+        tighten.tightened.len(),
+        tighten.loosened.len(),
+        tighten.is_safe()
+    );
+    println!(
+        "≤4 → ≤3（{} → {} 条）：变严 {} 条、变松 {} 条、is_safe = {}",
+        up4.len(),
+        up3.len(),
+        loosen.tightened.len(),
+        loosen.loosened.len(),
+        loosen.is_safe()
+    );
+    println!(
+        "is_stricter(≤3, ≤4) = {}；is_stricter(≤4, ≤3) = {}",
+        is_stricter(&up3, &up4),
+        is_stricter(&up4, &up3)
+    );
+    assert!(tighten.is_safe(), "变严应安全");
+    assert!(!loosen.is_safe(), "变松必须被拒");
+    assert!(is_stricter(&up3, &up4));
+    assert!(!is_stricter(&up4, &up3));
+    println!("→ 变严可采纳、变松被拒，四条断言全部成立");
 }
 
 /// 随机转移表（同一个 seed 必然给出同一张表）。

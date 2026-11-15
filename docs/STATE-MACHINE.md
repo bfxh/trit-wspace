@@ -155,3 +155,25 @@ Grouped 编码 repair_pairs：2 条编辑（(2,4 Neg→Pos) + (4,4 Pos→Neg)）
 按这条规则，长度 3 → 4 允许（变严，暴露更多承重转换），长度 4 → 3 不允许（变松，
 让真问题变得无关紧要）。`program` 的 `require_after` 天然实现「变严」这一侧：
 更严的验证集只会让更多编辑被拒绝，不会让错误编辑被接受。
+
+### 7.4 已落地（2026-11-15）
+
+代码：`src/state_machine.rs` 的 `load_bearing_map` / `VerifyShift` / `verify_shift` /
+`is_stricter` / `all_sequences_up_to`；测试 21 项（含 8 项 §7 专项）；
+`examples/state_machine_edit.rs` 有可复跑演示。
+
+读数（累积验证集 ≤3 → ≤4）：
+
+```
+≤3 → ≤4（39 → 120 条）：变严 3 条、变松 0 条、is_safe = true
+≤4 → ≤3（120 → 39 条）：变严 0 条、变松 3 条、is_safe = false
+is_stricter(≤3, ≤4) = true；is_stricter(≤4, ≤3) = false
+```
+
+**一个实现细节值得记**：`all_sequences(n)` 给的是「恰好长度 `n`」那一批，两批
+**互不相交**（长度不同），所以「长度 3 → 4」在数学上**不是超集**——那是两套不同的
+验证集，不是「变严」。真正的变严必须用累积集 `all_sequences_up_to(n)`（长度 `1..=n`）。
+
+这个坑是 `is_stricter_detects_proper_superset` 测试抓到的（第一版实现还把子集方向
+写反了：`new ⊆ old` 应为 `old ⊆ new`）。**判据本身的错误比被验证对象的错误更难发现**，
+所以 §7.2 第 3 条（承重变化报告）应该成为改验证集时的强制步骤。
