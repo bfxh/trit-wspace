@@ -34,7 +34,7 @@ const D: usize = 16;
 const H: usize = 256;
 const STEPS: usize = 3000;
 /// 教师（f32）的训练步数——单独可调，用来分清「步数不足」还是「容量不足」。
-const TEACHER_STEPS: usize = 30000;
+const TEACHER_STEPS: usize = 5000;
 /// 教师阶段的学习率——对齐 voice_hint（f32 能 500/500）；0.05 会把小 MLP 训塌。
 const TEACHER_LR: f32 = 0.01;
 const BATCH: usize = 2;
@@ -882,7 +882,7 @@ fn main() {
             first = mean;
         }
         last = mean;
-        if step % 5000 == 0 || step + 1 == TEACHER_STEPS {
+        if step % 1000 == 0 || step + 1 == TEACHER_STEPS {
             let pass = eval_teacher(&teacher);
             let mark = if pass > best_pass {
                 "（新最优）"
