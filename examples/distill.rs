@@ -46,7 +46,7 @@ const HIDDEN_LAMBDA: f32 = 0.0;
 const KD_TEMPERATURE: f32 = 0.1;
 /// 自适应温度：T = teacher 的 max|logits| / 8。
 /// §11.34 的教训：固定 T 在不同 logits 尺度下会失效（754 的尺度下 T=0.1 等于 1e-4）。
-const KD_AUTO_T: bool = true;
+const KD_AUTO_T: bool = false;
 const MAX_GEN: usize = 40;
 const VALID: usize = 500;
 
@@ -252,6 +252,9 @@ struct Lm {
     w2_q: Vec<f32>,
     s1: f32,
     s2: f32,
+    /// 输出缩放（exp 参数化）：初始 0.0 = 缩放 1.0。
+    /// student 学这一项来匹配 teacher 的 logits 尺度（§11.36 的 754 vs 30 矛盾）。
+    log_scale: f32,
 }
 
 struct Adam {
@@ -318,6 +321,7 @@ impl Lm {
             w2_q,
             s1,
             s2,
+            log_scale: 0.0,
         }
     }
 
@@ -366,7 +370,7 @@ impl Lm {
             for col in 0..H {
                 sum += w2_q[row * H + col] * h[col] * s2;
             }
-            logits[row] = sum;
+            logits[row] = sum * self.log_scale.exp();
         }
         (x, h, logits, s1, s2)
     }
@@ -758,6 +762,7 @@ fn main() {
     let mut adam_b1 = Adam::new(H);
     let mut adam_w2 = Adam::new(v * H);
     let mut adam_b2 = Adam::new(v);
+    let mut adam_scale = Adam::new(1);
 
     let mut cursor = 0usize;
     let mut first = 0.0f32;
@@ -949,6 +954,7 @@ fn main() {
     for step in 0..STEPS {
         let mut cos_sum = 0.0f32;
         let mut cos_n = 0usize;
+        let mut g_log_scale = 0.0f32;
         for buffer in [&mut g_emb, &mut g_w1, &mut g_b1, &mut g_w2, &mut g_b2] {
             for slot in buffer.iter_mut() {
                 *slot = 0.0;
@@ -967,32 +973,18 @@ fn main() {
                 let (ce, dlogits) = if HIDDEN_LAMBDA > 0.0 {
                     Lm::softmax_loss(&logits, seq[t])
                 } else {
-                    // 逐位置归一化温度：teacher 与 student 各自按本位置的 max|logits| 归一到
-                    // 单位尺度，再用统一相对温度 1/8 做 softmax（对 logits 尺度的离群值免疫）。
-                    let t_scale = t_logits
-                        .iter()
-                        .fold(0.0f32, |acc, x| acc.max(x.abs()))
-                        .max(1e-6);
-                    let s_scale = logits
-                        .iter()
-                        .fold(0.0f32, |acc, x| acc.max(x.abs()))
-                        .max(1e-6);
-                    let temp = 1.0f32 / 8.0;
-                    let t_norm: Vec<f32> = t_logits.iter().map(|x| x / t_scale).collect();
-                    let s_norm: Vec<f32> = logits.iter().map(|x| x / s_scale).collect();
-                    let p_t = Lm::softmax_temp(&t_norm, temp);
-                    let p_s = Lm::softmax_temp(&s_norm, temp);
+                    // 固定温度（KD_AUTO_T = false 时 kd_temp = 0.1）。student 的 logits 尺度
+                    // 交给可学习的 log_scale 去匹配 teacher（§11.36 的 754 vs 30 矛盾）。
+                    let temp = kd_temp;
+                    let p_t = Lm::softmax_temp(&t_logits, temp);
+                    let p_s = Lm::softmax_temp(&logits, temp);
                     let kl: f32 = p_t
                         .iter()
                         .zip(&p_s)
                         .map(|(a, b)| a * (a.max(1e-9).ln() - b.max(1e-9).ln()))
                         .sum();
-                    // 链式法则：归一化引入 1/s_scale，所以 dL/dz_s = T·(p_s - p_t)/s_scale
-                    let d: Vec<f32> = p_s
-                        .iter()
-                        .zip(&p_t)
-                        .map(|(a, b)| (a - b) * temp / s_scale)
-                        .collect();
+                    // 标准 KD：L = T²·KL，dL/dz_s = T·(p_s - p_t)
+                    let d: Vec<f32> = p_s.iter().zip(&p_t).map(|(a, b)| (a - b) * temp).collect();
                     (kl * temp * temp, d)
                 };
                 // 表示蒸馏：回归 teacher 的 hidden states（两边 h 维度同为 H，无需投影）。
@@ -1036,6 +1028,10 @@ fn main() {
                         g_w2[row * H + col] += dlogits[row] * h[col] * s2;
                     }
                 }
+                // log_scale 的梯度：logits = sum·exp(w) ⇒ ∂L/∂w = Σ_row dlogits[row]·logits[row]
+                for row in 0..v {
+                    g_log_scale += dlogits[row] * logits[row];
+                }
                 let mut dh = [0.0f32; H];
                 for row in 0..v {
                     for col in 0..H {
@@ -1076,11 +1072,15 @@ fn main() {
                 *slot *= inv;
             }
         }
+        g_log_scale *= inv;
         adam_emb.step(&mut student.emb, &g_emb, LR);
         adam_w1.step(&mut student.w1, &g_w1, LR);
         adam_b1.step(&mut student.b1, &g_b1, LR);
         adam_w2.step(&mut student.w2, &g_w2, LR);
         adam_b2.step(&mut student.b2, &g_b2, LR);
+        let mut scale_buf = [student.log_scale];
+        adam_scale.step(&mut scale_buf, &[g_log_scale], LR);
+        student.log_scale = scale_buf[0];
         student.requantize();
 
         let mean = total / count.max(1) as f32;
@@ -1090,10 +1090,11 @@ fn main() {
         last2 = mean;
         if step % 500 == 0 || step + 1 == STEPS {
             println!(
-                "  蒸馏第 {:>4} 步｜loss {:.4}｜h cos {:.4}",
+                "  蒸馏第 {:>4} 步｜loss {:.4}｜h cos {:.4}｜缩放 {:.3}",
                 step + 1,
                 mean,
-                cos_sum / cos_n.max(1) as f32
+                cos_sum / cos_n.max(1) as f32,
+                student.log_scale.exp()
             );
         }
     }
