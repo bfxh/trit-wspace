@@ -209,6 +209,8 @@ enum Decode {
     Penalized,
     /// 温度采样 + top-k，打破确定性循环。
     Sample,
+    /// 纯 argmax（无 repeat-penalty）——用来分离「惩罚策略」和「模型本身」的贡献。
+    Raw,
 }
 
 /// 这个三元组是否已经在生成的序列里出现过。
@@ -486,6 +488,15 @@ impl Lm {
                     }
                 }
                 ranked[0]
+            }
+            Decode::Raw => {
+                let mut best = 0usize;
+                for (offset, value) in logits.iter().enumerate() {
+                    if *value > logits[best] {
+                        best = offset;
+                    }
+                }
+                best
             }
         }
     }
@@ -862,6 +873,7 @@ fn main() {
     // 验证集：同一个模型，三种解码各跑一遍验收器。
     let modes = [
         ("贪心", Decode::Greedy),
+        ("纯贪心（无惩罚）", Decode::Raw),
         ("贪心+3gram惩罚", Decode::Penalized),
         ("采样 temp0.8 top-k20", Decode::Sample),
     ];
