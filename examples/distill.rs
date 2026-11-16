@@ -48,6 +48,8 @@ const KD_TEMPERATURE: f32 = 0.1;
 /// §11.34 的教训：固定 T 在不同 logits 尺度下会失效（754 的尺度下 T=0.1 等于 1e-4）。
 const KD_AUTO_T: bool = false;
 const MAX_GEN: usize = 40;
+/// 最小生成长度：不足这么多字时禁止吐 EOS（§11.40：student 8 字就停）。
+const MIN_GEN: usize = 12;
 const VALID: usize = 500;
 
 const BOS: char = '\u{2}';
@@ -430,7 +432,11 @@ impl Lm {
         let mut seq = prefix.to_vec();
         let mut rng = 0x5EED_1234u64;
         for _ in 0..max_len {
-            let (_, _, logits, _, _) = self.forward(&Self::window_of(&seq, pad), ternary);
+            let (_, _, mut logits, _, _) = self.forward(&Self::window_of(&seq, pad), ternary);
+            // 最小生成长度：不足 MIN_GEN 字时禁止吐 EOS（§11.40 的长度塌缩：student 8 字就停）。
+            if seq.len() < prefix.len() + MIN_GEN {
+                logits[eos] = f32::NEG_INFINITY;
+            }
             let best = self.next_token(&logits, &seq, mode, &mut rng);
             if best == eos {
                 break;
