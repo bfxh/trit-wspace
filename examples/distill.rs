@@ -40,7 +40,7 @@ const TEACHER_LR: f32 = 0.01;
 const BATCH: usize = 2;
 const LR: f32 = 0.05;
 /// 阶段 2 的 hidden 蒸馏权重：0 表示只用硬标签 CE（对照臂）。
-const HIDDEN_LAMBDA: f32 = 1.0;
+const HIDDEN_LAMBDA: f32 = 0.0;
 const MAX_GEN: usize = 40;
 const VALID: usize = 500;
 
