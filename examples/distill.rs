@@ -31,7 +31,7 @@ use trit_wspace::voice::{Brief, Issue, Template, Voice, audit, describe};
 
 const W: usize = 48;
 const D: usize = 16;
-const H: usize = 128;
+const H: usize = 256;
 const STEPS: usize = 3000;
 /// 教师（f32）的训练步数——单独可调，用来分清「步数不足」还是「容量不足」。
 const TEACHER_STEPS: usize = 3000;
