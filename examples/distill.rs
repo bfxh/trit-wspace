@@ -34,7 +34,7 @@ const D: usize = 16;
 const H: usize = 256;
 const STEPS: usize = 3000;
 /// 教师（f32）的训练步数——单独可调，用来分清「步数不足」还是「容量不足」。
-const TEACHER_STEPS: usize = 3000;
+const TEACHER_STEPS: usize = 30000;
 /// 教师阶段的学习率——对齐 voice_hint（f32 能 500/500）；0.05 会把小 MLP 训塌。
 const TEACHER_LR: f32 = 0.01;
 const BATCH: usize = 2;
@@ -231,6 +231,9 @@ fn quantize(values: &[f32]) -> (Vec<f32>, f32) {
         .collect();
     (q, scale)
 }
+
+/// 早停保存的教师权重：(emb, w1, b1, w2, b2)。
+type TeacherWeights = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
 
 struct Lm {
     vocab: Vec<char>,
@@ -651,12 +654,37 @@ fn main() {
     let mut cursor = 0usize;
     let mut first = 0.0f32;
     let mut last = 0.0f32;
+    // 早停：loss 在 1.20↔2.91 之间剧烈震荡（§11.33），按验证集贪心验收保存最佳权重。
+    // 评估用验证集前 200 条做代理（只为相对比较，不需要全量）。
+    let mut best_pass = 0usize;
+    let mut best_loss = f32::INFINITY;
+    let mut best: Option<TeacherWeights> = None;
+    let eval_teacher = |model: &Lm| -> usize {
+        let mut passed = 0usize;
+        for pair in valid.iter().take(200) {
+            let mut prefix = vec![bos];
+            for ch in pair.code.chars() {
+                if let Some(id) = model.index.get(&ch) {
+                    prefix.push(*id);
+                }
+            }
+            prefix.push(sep);
+            let text = model.decode(&model.generate(&prefix, MAX_GEN, Decode::Greedy, false));
+            if audit(&pair.brief, Some(&text)).is_empty() {
+                passed += 1;
+            }
+        }
+        passed
+    };
     for step in 0..TEACHER_STEPS {
         for buffer in [&mut g_emb, &mut g_w1, &mut g_b1, &mut g_w2, &mut g_b2] {
             for slot in buffer.iter_mut() {
                 *slot = 0.0;
             }
         }
+        // 余弦退火：LR 从 TEACHER_LR 平滑降到 0，避免长训发散（§11.32 的固定 LR 30000 步就崩了）。
+        let progress = step as f32 / TEACHER_STEPS.max(1) as f32;
+        let lr_now = TEACHER_LR * 0.5 * (1.0 + (std::f32::consts::PI * progress).cos());
         let mut total = 0.0f32;
         let mut count = 0usize;
         for _ in 0..BATCH {
@@ -712,22 +740,52 @@ fn main() {
                 *slot *= inv;
             }
         }
-        adam_emb.step(&mut teacher.emb, &g_emb, TEACHER_LR);
-        adam_w1.step(&mut teacher.w1, &g_w1, TEACHER_LR);
-        adam_b1.step(&mut teacher.b1, &g_b1, TEACHER_LR);
-        adam_w2.step(&mut teacher.w2, &g_w2, TEACHER_LR);
-        adam_b2.step(&mut teacher.b2, &g_b2, TEACHER_LR);
+        adam_emb.step(&mut teacher.emb, &g_emb, lr_now);
+        adam_w1.step(&mut teacher.w1, &g_w1, lr_now);
+        adam_b1.step(&mut teacher.b1, &g_b1, lr_now);
+        adam_w2.step(&mut teacher.w2, &g_w2, lr_now);
+        adam_b2.step(&mut teacher.b2, &g_b2, lr_now);
 
         let mean = total / count.max(1) as f32;
         if step == 0 {
             first = mean;
         }
         last = mean;
-        if step % 500 == 0 || step + 1 == TEACHER_STEPS {
-            println!("  第 {:>4} 步｜loss {:.4} nats", step + 1, mean);
+        if step % 5000 == 0 || step + 1 == TEACHER_STEPS {
+            let pass = eval_teacher(&teacher);
+            let mark = if pass > best_pass {
+                "（新最优）"
+            } else {
+                ""
+            };
+            println!(
+                "  第 {:>5} 步｜loss {:.4} nats｜lr {:.5}｜验收 {pass}/200 {mark}",
+                step + 1,
+                mean,
+                lr_now
+            );
+            if pass > best_pass {
+                best_pass = pass;
+                best_loss = mean;
+                best = Some((
+                    teacher.emb.clone(),
+                    teacher.w1.clone(),
+                    teacher.b1.clone(),
+                    teacher.w2.clone(),
+                    teacher.b2.clone(),
+                ));
+            }
         }
     }
     println!("  教师（f32）完成：loss {first:.4} → {last:.4}");
+    if let Some((emb, w1, b1, w2, b2)) = best {
+        teacher.emb = emb;
+        teacher.w1 = w1;
+        teacher.b1 = b1;
+        teacher.w2 = w2;
+        teacher.b2 = b2;
+        println!("  早停：恢复验证集最优权重（验收 {best_pass}/200，loss {best_loss:.4}）");
+    }
 
     // 阶段 2：学生（三值）从教师的 hidden states 蒸馏（+ 硬标签 CE）。
     let mut cursor2 = 0usize;
