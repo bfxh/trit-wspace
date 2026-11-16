@@ -33,6 +33,10 @@ const W: usize = 48;
 const D: usize = 16;
 const H: usize = 128;
 const STEPS: usize = 3000;
+/// 教师（f32）的训练步数——单独可调，用来分清「步数不足」还是「容量不足」。
+const TEACHER_STEPS: usize = 3000;
+/// 教师阶段的学习率——对齐 voice_hint（f32 能 500/500）；0.05 会把小 MLP 训塌。
+const TEACHER_LR: f32 = 0.01;
 const BATCH: usize = 2;
 const LR: f32 = 0.05;
 /// 阶段 2 的 hidden 蒸馏权重：0 表示只用硬标签 CE（对照臂）。
@@ -254,7 +258,7 @@ impl Adam {
         }
     }
 
-    fn step(&mut self, params: &mut [f32], grads: &[f32]) {
+    fn step(&mut self, params: &mut [f32], grads: &[f32], lr: f32) {
         self.t += 1.0;
         let (beta1, beta2, eps) = (0.9f32, 0.999f32, 1e-8f32);
         let bias1 = 1.0 - beta1.powf(self.t);
@@ -262,7 +266,7 @@ impl Adam {
         for i in 0..params.len() {
             self.m[i] = beta1 * self.m[i] + (1.0 - beta1) * grads[i];
             self.v[i] = beta2 * self.v[i] + (1.0 - beta2) * grads[i] * grads[i];
-            params[i] -= LR * (self.m[i] / bias1) / ((self.v[i] / bias2).sqrt() + eps);
+            params[i] -= lr * (self.m[i] / bias1) / ((self.v[i] / bias2).sqrt() + eps);
         }
     }
 }
@@ -628,7 +632,7 @@ fn main() {
     let mut cursor = 0usize;
     let mut first = 0.0f32;
     let mut last = 0.0f32;
-    for step in 0..STEPS {
+    for step in 0..TEACHER_STEPS {
         for buffer in [&mut g_emb, &mut g_w1, &mut g_b1, &mut g_w2, &mut g_b2] {
             for slot in buffer.iter_mut() {
                 *slot = 0.0;
@@ -689,18 +693,18 @@ fn main() {
                 *slot *= inv;
             }
         }
-        adam_emb.step(&mut teacher.emb, &g_emb);
-        adam_w1.step(&mut teacher.w1, &g_w1);
-        adam_b1.step(&mut teacher.b1, &g_b1);
-        adam_w2.step(&mut teacher.w2, &g_w2);
-        adam_b2.step(&mut teacher.b2, &g_b2);
+        adam_emb.step(&mut teacher.emb, &g_emb, TEACHER_LR);
+        adam_w1.step(&mut teacher.w1, &g_w1, TEACHER_LR);
+        adam_b1.step(&mut teacher.b1, &g_b1, TEACHER_LR);
+        adam_w2.step(&mut teacher.w2, &g_w2, TEACHER_LR);
+        adam_b2.step(&mut teacher.b2, &g_b2, TEACHER_LR);
 
         let mean = total / count.max(1) as f32;
         if step == 0 {
             first = mean;
         }
         last = mean;
-        if step % 500 == 0 || step + 1 == STEPS {
+        if step % 500 == 0 || step + 1 == TEACHER_STEPS {
             println!("  第 {:>4} 步｜loss {:.4} nats", step + 1, mean);
         }
     }
@@ -822,11 +826,11 @@ fn main() {
                 *slot *= inv;
             }
         }
-        adam_emb.step(&mut student.emb, &g_emb);
-        adam_w1.step(&mut student.w1, &g_w1);
-        adam_b1.step(&mut student.b1, &g_b1);
-        adam_w2.step(&mut student.w2, &g_w2);
-        adam_b2.step(&mut student.b2, &g_b2);
+        adam_emb.step(&mut student.emb, &g_emb, LR);
+        adam_w1.step(&mut student.w1, &g_w1, LR);
+        adam_b1.step(&mut student.b1, &g_b1, LR);
+        adam_w2.step(&mut student.w2, &g_w2, LR);
+        adam_b2.step(&mut student.b2, &g_b2, LR);
         student.requantize();
 
         let mean = total / count.max(1) as f32;
