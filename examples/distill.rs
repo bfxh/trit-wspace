@@ -650,9 +650,8 @@ fn main() {
     let v = teacher.len_vocab();
 
     // 从 target/distill_teacher.bin 加载早停选出的教师权重（布局固定为 emb/w1/b1/w2/b2）。
-    let load_teacher = |model: &mut Lm| {
-        let blob =
-            std::fs::read("target/distill_teacher.bin").expect("缺 target/distill_teacher.bin");
+    let load_teacher = |model: &mut Lm, path: &str| {
+        let blob = std::fs::read(path).unwrap_or_else(|e| panic!("读 {path} 失败：{e}"));
         let lens = [v * D, H * W * D, H, v * H, v];
         let mut offset = 0usize;
         let mut parts: Vec<Vec<f32>> = Vec::with_capacity(lens.len());
@@ -789,7 +788,25 @@ fn main() {
         }
         passed
     };
-    let use_cached = std::env::var("DISTILL_LOAD").is_ok();
+    // 存一份权重快照（布局固定为 emb/w1/b1/w2/b2）。
+    let save_teacher = |path: &str, w: &TeacherWeights| {
+        let mut blob: Vec<u8> = Vec::new();
+        for part in [&w.0, &w.1, &w.2, &w.3, &w.4] {
+            for value in part {
+                blob.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        std::fs::create_dir_all("target").expect("建 target 目录失败");
+        std::fs::write(path, &blob).expect("写 teacher 权重失败");
+        println!("  已存盘 {path}（{} 字节）", blob.len());
+    };
+
+    // DISTILL_LOAD=1 用早停最优；DISTILL_CKPT=<step> 选用某个快照；都不设则训练。
+    let cache_path = match std::env::var("DISTILL_CKPT") {
+        Ok(step) if !step.is_empty() => format!("target/distill_teacher_{step}.bin"),
+        _ => "target/distill_teacher.bin".to_string(),
+    };
+    let use_cached = std::env::var("DISTILL_LOAD").is_ok() || std::env::var("DISTILL_CKPT").is_ok();
     for step in 0..if use_cached { 0 } else { TEACHER_STEPS } {
         for buffer in [&mut g_emb, &mut g_w1, &mut g_b1, &mut g_w2, &mut g_b2] {
             for slot in buffer.iter_mut() {
@@ -889,20 +906,26 @@ fn main() {
                     teacher.b2.clone(),
                 ));
             }
+            // 每个评估点都存一份快照，后面可以挑「尺度适中」的那个做蒸馏。
+            save_teacher(
+                &format!("target/distill_teacher_{}.bin", step + 1),
+                &(
+                    teacher.emb.clone(),
+                    teacher.w1.clone(),
+                    teacher.b1.clone(),
+                    teacher.w2.clone(),
+                    teacher.b2.clone(),
+                ),
+            );
         }
     }
     println!("  教师（f32）完成：loss {first:.4} → {last:.4}");
     if let Some((emb, w1, b1, w2, b2)) = best {
-        // 存盘：以后可跳过整段教师训练（45 分钟）直接复用含早停选出的权重。
-        let mut blob: Vec<u8> = Vec::new();
-        for part in [&emb, &w1, &b1, &w2, &b2] {
-            for value in part {
-                blob.extend_from_slice(&value.to_le_bytes());
-            }
-        }
-        std::fs::create_dir_all("target").expect("建 target 目录失败");
-        std::fs::write("target/distill_teacher.bin", &blob).expect("写 teacher 权重失败");
-        println!("  已存盘 target/distill_teacher.bin（{} 字节）", blob.len());
+        // 早停最优另存为默认路径（DISTILL_LOAD=1 时直接复用）。
+        save_teacher(
+            "target/distill_teacher.bin",
+            &(emb.clone(), w1.clone(), b1.clone(), w2.clone(), b2.clone()),
+        );
 
         teacher.emb = emb;
         teacher.w1 = w1;
@@ -913,8 +936,8 @@ fn main() {
     }
 
     if use_cached {
-        load_teacher(&mut teacher);
-        println!("  已加载 target/distill_teacher.bin（跳过教师训练）");
+        load_teacher(&mut teacher, &cache_path);
+        println!("  已加载 {cache_path}（跳过教师训练）");
     }
 
     // 自适应温度：按 teacher 的真实 logits 尺度定温（§11.34：固定 T 会随尺度失效）。
