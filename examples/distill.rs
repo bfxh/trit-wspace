@@ -41,6 +41,8 @@ const BATCH: usize = 2;
 const LR: f32 = 0.05;
 /// 阶段 2 的 hidden 蒸馏权重：0 表示只用硬标签 CE（对照臂）。
 const HIDDEN_LAMBDA: f32 = 0.0;
+/// KL 蒸馏的温度：T>1 软化 teacher 分布（暴露暗知识），T<1 锐化。
+const KD_TEMPERATURE: f32 = 0.5;
 const MAX_GEN: usize = 40;
 const VALID: usize = 500;
 
@@ -375,6 +377,12 @@ impl Lm {
         let exps: Vec<f32> = logits.iter().map(|value| (value - max).exp()).collect();
         let total: f32 = exps.iter().sum();
         exps.iter().map(|value| value / total).collect()
+    }
+
+    /// 带温度的 softmax：T > 1 更平，T < 1 更尖。
+    fn softmax_temp(logits: &[f32], temp: f32) -> Vec<f32> {
+        let scaled: Vec<f32> = logits.iter().map(|value| value / temp).collect();
+        Self::softmax(&scaled)
     }
 
     fn softmax_loss(logits: &[f32], target: usize) -> (f32, Vec<f32>) {
@@ -735,15 +743,17 @@ fn main() {
                 let (ce, dlogits) = if HIDDEN_LAMBDA > 0.0 {
                     Lm::softmax_loss(&logits, seq[t])
                 } else {
-                    let p_t = Lm::softmax(&t_logits);
-                    let p_s = Lm::softmax(&logits);
+                    let temp = KD_TEMPERATURE;
+                    let p_t = Lm::softmax_temp(&t_logits, temp);
+                    let p_s = Lm::softmax_temp(&logits, temp);
                     let kl: f32 = p_t
                         .iter()
                         .zip(&p_s)
                         .map(|(a, b)| a * (a.max(1e-9).ln() - b.max(1e-9).ln()))
                         .sum();
-                    let d: Vec<f32> = p_s.iter().zip(&p_t).map(|(a, b)| a - b).collect();
-                    (kl, d)
+                    // 标准 KD：L = T²·KL，dL/dz_s = T·(p_s - p_t)
+                    let d: Vec<f32> = p_s.iter().zip(&p_t).map(|(a, b)| (a - b) * temp).collect();
+                    (kl * temp * temp, d)
                 };
                 // 表示蒸馏：回归 teacher 的 hidden states（两边 h 维度同为 H，无需投影）。
                 let h_mse: f32 = h
