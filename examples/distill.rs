@@ -967,16 +967,32 @@ fn main() {
                 let (ce, dlogits) = if HIDDEN_LAMBDA > 0.0 {
                     Lm::softmax_loss(&logits, seq[t])
                 } else {
-                    let temp = kd_temp;
-                    let p_t = Lm::softmax_temp(&t_logits, temp);
-                    let p_s = Lm::softmax_temp(&logits, temp);
+                    // 逐位置归一化温度：teacher 与 student 各自按本位置的 max|logits| 归一到
+                    // 单位尺度，再用统一相对温度 1/8 做 softmax（对 logits 尺度的离群值免疫）。
+                    let t_scale = t_logits
+                        .iter()
+                        .fold(0.0f32, |acc, x| acc.max(x.abs()))
+                        .max(1e-6);
+                    let s_scale = logits
+                        .iter()
+                        .fold(0.0f32, |acc, x| acc.max(x.abs()))
+                        .max(1e-6);
+                    let temp = 1.0f32 / 8.0;
+                    let t_norm: Vec<f32> = t_logits.iter().map(|x| x / t_scale).collect();
+                    let s_norm: Vec<f32> = logits.iter().map(|x| x / s_scale).collect();
+                    let p_t = Lm::softmax_temp(&t_norm, temp);
+                    let p_s = Lm::softmax_temp(&s_norm, temp);
                     let kl: f32 = p_t
                         .iter()
                         .zip(&p_s)
                         .map(|(a, b)| a * (a.max(1e-9).ln() - b.max(1e-9).ln()))
                         .sum();
-                    // 标准 KD：L = T²·KL，dL/dz_s = T·(p_s - p_t)
-                    let d: Vec<f32> = p_s.iter().zip(&p_t).map(|(a, b)| (a - b) * temp).collect();
+                    // 链式法则：归一化引入 1/s_scale，所以 dL/dz_s = T·(p_s - p_t)/s_scale
+                    let d: Vec<f32> = p_s
+                        .iter()
+                        .zip(&p_t)
+                        .map(|(a, b)| (a - b) * temp / s_scale)
+                        .collect();
                     (kl * temp * temp, d)
                 };
                 // 表示蒸馏：回归 teacher 的 hidden states（两边 h 维度同为 H，无需投影）。
