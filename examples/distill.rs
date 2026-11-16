@@ -1236,8 +1236,10 @@ fn main() {
     diagnose(&sequences[..sequences.len().min(100)], "训练集前 100 条");
     diagnose(&valid_seqs, "验证集");
 
-    // teacher（f32）自己的贪心生成——确认教师侧没问题。
+    // teacher（f32）自己的贪心生成——先看清 teacher 生成的是长句还是碎片。
     let mut teacher_passed = 0usize;
+    let mut teacher_len_sum = 0usize;
+    let mut teacher_samples: Vec<(String, String, usize)> = Vec::new();
     for pair in valid {
         let mut prefix = vec![bos];
         for ch in pair.code.chars() {
@@ -1247,15 +1249,25 @@ fn main() {
         }
         prefix.push(sep);
         let text = teacher.decode(&teacher.generate(&prefix, MAX_GEN, Decode::Greedy, false));
+        let chars = text.chars().count();
+        teacher_len_sum += chars;
+        if teacher_samples.len() < 3 {
+            teacher_samples.push((pair.text.clone(), text.clone(), chars));
+        }
         if audit(&pair.brief, Some(&text)).is_empty() {
             teacher_passed += 1;
         }
     }
     println!(
-        "  Teacher（f32）贪心：{teacher_passed}/{}（{:.1}%）",
+        "  Teacher（f32）贪心：{teacher_passed}/{}（{:.1}%）｜平均 {:.1} 字",
         valid.len(),
-        teacher_passed as f64 / valid.len().max(1) as f64 * 100.0
+        teacher_passed as f64 / valid.len().max(1) as f64 * 100.0,
+        teacher_len_sum as f64 / valid.len().max(1) as f64
     );
+    for (want, got, chars) in &teacher_samples {
+        println!("    Teacher 目标（{} 字）：{want}", want.chars().count());
+        println!("    Teacher 生成（{chars} 字）：{got}");
+    }
 
     // 基线：模板嘴（它必须 100% 通过）。
     let mut template_passed = 0usize;
