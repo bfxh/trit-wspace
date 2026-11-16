@@ -393,13 +393,19 @@ impl Lm {
         window
     }
 
-    fn generate(&self, prefix: &[usize], max_len: usize, mode: Decode) -> Vec<usize> {
+    fn generate(
+        &self,
+        prefix: &[usize],
+        max_len: usize,
+        mode: Decode,
+        ternary: bool,
+    ) -> Vec<usize> {
         let pad = *self.index.get(&PAD).expect("缺 PAD");
         let eos = *self.index.get(&EOS).expect("缺 EOS");
         let mut seq = prefix.to_vec();
         let mut rng = 0x5EED_1234u64;
         for _ in 0..max_len {
-            let (_, _, logits, _, _) = self.forward(&Self::window_of(&seq, pad), true);
+            let (_, _, logits, _, _) = self.forward(&Self::window_of(&seq, pad), ternary);
             let best = self.next_token(&logits, &seq, mode, &mut rng);
             if best == eos {
                 break;
@@ -859,7 +865,7 @@ fn main() {
                 }
             }
             prefix.push(sep);
-            let text = student.decode(&student.generate(&prefix, MAX_GEN, mode));
+            let text = student.decode(&student.generate(&prefix, MAX_GEN, mode, true));
             let issues = audit(&pair.brief, Some(&text));
             generated.push(text.clone());
             if issues.is_empty() {
@@ -875,6 +881,82 @@ fn main() {
         }
         report.push((name, passed, by_code, samples, generated));
     }
+
+    // === 生成端诊断 ===
+    // 训练集上 KL 掉到 0.136，生成却全崩——先分清是「学不到」还是「解码坏」。
+    fn argmax_of(values: &[f32]) -> usize {
+        let mut best = 0usize;
+        for (offset, value) in values.iter().enumerate() {
+            if *value > values[best] {
+                best = offset;
+            }
+        }
+        best
+    }
+    let diagnose = |seqs: &[Vec<usize>], label: &str| {
+        let (mut s_hit, mut t_hit, mut agree, mut n) = (0usize, 0usize, 0usize, 0usize);
+        for seq in seqs {
+            for t in 1..seq.len() {
+                let window = Lm::window_of(&seq[..t], pad);
+                let (_, _, s_logits, _, _) = student.forward(&window, true);
+                let (_, _, t_logits, _, _) = teacher.forward(&window, false);
+                let s_best = argmax_of(&s_logits);
+                let t_best = argmax_of(&t_logits);
+                if s_best == seq[t] {
+                    s_hit += 1;
+                }
+                if t_best == seq[t] {
+                    t_hit += 1;
+                }
+                if s_best == t_best {
+                    agree += 1;
+                }
+                n += 1;
+            }
+        }
+        let percent = |hits: usize| hits as f64 / n.max(1) as f64 * 100.0;
+        println!(
+            "  {label}：student 命中 {s_hit}/{n}（{:.1}%）｜teacher 命中 {t_hit}/{n}（{:.1}%）｜argmax 一致 {agree}/{n}（{:.1}%）",
+            percent(s_hit),
+            percent(t_hit),
+            percent(agree)
+        );
+    };
+    let valid_seqs: Vec<Vec<usize>> = valid
+        .iter()
+        .map(|pair| {
+            let mut seq = vec![bos];
+            seq.extend(teacher.encode(&pair.code));
+            seq.push(sep);
+            seq.extend(teacher.encode(&pair.text));
+            seq.push(eos);
+            seq
+        })
+        .collect();
+    println!("\n=== 生成端诊断（teacher forcing）===");
+    diagnose(&sequences[..sequences.len().min(100)], "训练集前 100 条");
+    diagnose(&valid_seqs, "验证集");
+
+    // teacher（f32）自己的贪心生成——确认教师侧没问题。
+    let mut teacher_passed = 0usize;
+    for pair in valid {
+        let mut prefix = vec![bos];
+        for ch in pair.code.chars() {
+            if let Some(id) = teacher.index.get(&ch) {
+                prefix.push(*id);
+            }
+        }
+        prefix.push(sep);
+        let text = teacher.decode(&teacher.generate(&prefix, MAX_GEN, Decode::Greedy, false));
+        if audit(&pair.brief, Some(&text)).is_empty() {
+            teacher_passed += 1;
+        }
+    }
+    println!(
+        "  Teacher（f32）贪心：{teacher_passed}/{}（{:.1}%）",
+        valid.len(),
+        teacher_passed as f64 / valid.len().max(1) as f64 * 100.0
+    );
 
     // 基线：模板嘴（它必须 100% 通过）。
     let mut template_passed = 0usize;
