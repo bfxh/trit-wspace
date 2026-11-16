@@ -640,6 +640,71 @@ fn main() {
         .collect();
 
     let v = teacher.len_vocab();
+    // 诊断模式：加载存盘的 teacher 权重，用真实训练窗口统计（秒级，不训练）。
+    // 上一版诊断用了 probe[..2] 这种 2-token 窗口，不代表真实分布，这里改成完整序列逐位置。
+    if std::env::var("DISTILL_DIAG").is_ok() {
+        let blob =
+            std::fs::read("target/distill_teacher.bin").expect("缺 target/distill_teacher.bin");
+        let lens = [v * D, H * W * D, H, v * H, v];
+        let mut offset = 0usize;
+        let mut parts: Vec<Vec<f32>> = Vec::with_capacity(lens.len());
+        for len in lens {
+            let slice = &blob[offset..offset + len * 4];
+            let (words, _) = slice.as_chunks::<4>();
+            parts.push(words.iter().map(|w| f32::from_le_bytes(*w)).collect());
+            offset += len * 4;
+        }
+        teacher.emb = parts[0].clone();
+        teacher.w1 = parts[1].clone();
+        teacher.b1 = parts[2].clone();
+        teacher.w2 = parts[3].clone();
+        teacher.b2 = parts[4].clone();
+
+        let mut win_max = 0.0f32;
+        let (mut e1_sum, mut et_sum) = (0.0f32, 0.0f32);
+        let mut positions = 0usize;
+        let mut onehot = 0usize;
+        for pair in valid.iter().take(20) {
+            let mut seq = vec![bos];
+            seq.extend(teacher.encode(&pair.code));
+            seq.push(sep);
+            seq.extend(teacher.encode(&pair.text));
+            seq.push(eos);
+            for t in 1..seq.len() {
+                let window = Lm::window_of(&seq[..t], pad);
+                let (_, h, logits, _, _) = teacher.forward(&window, false);
+                win_max = win_max.max(logits.iter().fold(0.0f32, |acc, x| acc.max(x.abs())));
+                let h_max = h.iter().fold(0.0f32, |acc, x| acc.max(x.abs()));
+                if positions == 0 {
+                    println!("  [诊断·真实窗口] 首个位置 h max {h_max:.3}");
+                }
+                let p1 = Lm::softmax_temp(&logits, 1.0);
+                let pt = Lm::softmax_temp(&logits, KD_TEMPERATURE);
+                e1_sum += -p1
+                    .iter()
+                    .filter(|p| **p > 1e-9)
+                    .map(|p| *p * p.ln())
+                    .sum::<f32>();
+                et_sum += -pt
+                    .iter()
+                    .filter(|p| **p > 1e-9)
+                    .map(|p| *p * p.ln())
+                    .sum::<f32>();
+                if pt.iter().fold(0.0f32, |acc, x| acc.max(*x)) > 0.99 {
+                    onehot += 1;
+                }
+                positions += 1;
+            }
+        }
+        println!(
+            "  [诊断·真实窗口] 位置 {positions}｜logits max {win_max:.2}｜熵(T=1) {:.3}｜熵(T={}) {:.3} nats｜近 onehot {:.1}%",
+            e1_sum / positions as f32,
+            KD_TEMPERATURE,
+            et_sum / positions as f32,
+            onehot as f64 / positions as f64 * 100.0
+        );
+        return;
+    }
     let mut g_emb = vec![0.0f32; v * D];
     let mut g_w1 = vec![0.0f32; H * W * D];
     let mut g_b1 = vec![0.0f32; H];
@@ -779,12 +844,44 @@ fn main() {
     }
     println!("  教师（f32）完成：loss {first:.4} → {last:.4}");
     if let Some((emb, w1, b1, w2, b2)) = best {
+        // 存盘：以后可跳过整段教师训练（45 分钟）直接复用含早停选出的权重。
+        let mut blob: Vec<u8> = Vec::new();
+        for part in [&emb, &w1, &b1, &w2, &b2] {
+            for value in part {
+                blob.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        std::fs::create_dir_all("target").expect("建 target 目录失败");
+        std::fs::write("target/distill_teacher.bin", &blob).expect("写 teacher 权重失败");
+        println!("  已存盘 target/distill_teacher.bin（{} 字节）", blob.len());
+
         teacher.emb = emb;
         teacher.w1 = w1;
         teacher.b1 = b1;
         teacher.w2 = w2;
         teacher.b2 = b2;
         println!("  早停：恢复验证集最优权重（验收 {best_pass}/200，loss {best_loss:.4}）");
+    }
+
+    // 诊断：teacher 的 logits 尺度与 T 下的分布形状（§11.33 的 student 蒸崩怀疑由此而来）。
+    {
+        let probe = &sequences[0];
+        let window = Lm::window_of(&probe[..probe.len().min(2)], pad);
+        let (_, t_h, t_logits, _, _) = teacher.forward(&window, false);
+        let t_max = t_logits.iter().fold(0.0f32, |acc, x| acc.max(x.abs()));
+        let t_nan = t_logits.iter().filter(|x| !x.is_finite()).count();
+        let h_max = t_h.iter().fold(0.0f32, |acc, x| acc.max(x.abs()));
+        let probs = Lm::softmax_temp(&t_logits, KD_TEMPERATURE);
+        let entropy: f32 = -probs
+            .iter()
+            .filter(|p| **p > 1e-9)
+            .map(|p| *p * p.ln())
+            .sum::<f32>();
+        let top = probs.iter().fold(0.0f32, |acc, x| acc.max(*x));
+        println!(
+            "  [诊断] teacher｜logits max {t_max:.2}｜logits/T max {:.1}｜h max {h_max:.2}｜非有限 {t_nan}｜熵 {entropy:.3} nats｜top p {top:.4}",
+            t_max / KD_TEMPERATURE
+        );
     }
 
     // 阶段 2：学生（三值）从教师的 hidden states 蒸馏（+ 硬标签 CE）。
@@ -927,6 +1024,26 @@ fn main() {
         }
     }
     println!("  学生（三值）蒸馏完成：loss {first2:.4} → {last2:.4}");
+    // 诊断：student 的 logits 尺度与 T 下的分布形状。
+    {
+        let probe = &sequences[0];
+        let window = Lm::window_of(&probe[..probe.len().min(2)], pad);
+        let (_, s_h, s_logits, _, _) = student.forward(&window, true);
+        let s_max = s_logits.iter().fold(0.0f32, |acc, x| acc.max(x.abs()));
+        let s_nan = s_logits.iter().filter(|x| !x.is_finite()).count();
+        let h_max = s_h.iter().fold(0.0f32, |acc, x| acc.max(x.abs()));
+        let probs = Lm::softmax_temp(&s_logits, KD_TEMPERATURE);
+        let entropy: f32 = -probs
+            .iter()
+            .filter(|p| **p > 1e-9)
+            .map(|p| *p * p.ln())
+            .sum::<f32>();
+        let top = probs.iter().fold(0.0f32, |acc, x| acc.max(*x));
+        println!(
+            "  [诊断] student｜logits max {s_max:.2}｜logits/T max {:.1}｜h max {h_max:.2}｜非有限 {s_nan}｜熵 {entropy:.3} nats｜top p {top:.4}",
+            s_max / KD_TEMPERATURE
+        );
+    }
 
     // 验证集：同一个模型，三种解码各跑一遍验收器。
     let modes = [
