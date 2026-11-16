@@ -42,7 +42,11 @@ const LR: f32 = 0.05;
 /// 阶段 2 的 hidden 蒸馏权重：0 表示只用硬标签 CE（对照臂）。
 const HIDDEN_LAMBDA: f32 = 0.0;
 /// KL 蒸馏的温度：T>1 软化 teacher 分布（暴露暗知识），T<1 锐化。
+/// 固定温度（KD_AUTO_T = false 时使用）。
 const KD_TEMPERATURE: f32 = 0.1;
+/// 自适应温度：T = teacher 的 max|logits| / 8。
+/// §11.34 的教训：固定 T 在不同 logits 尺度下会失效（754 的尺度下 T=0.1 等于 1e-4）。
+const KD_AUTO_T: bool = true;
 const MAX_GEN: usize = 40;
 const VALID: usize = 500;
 
@@ -640,6 +644,45 @@ fn main() {
         .collect();
 
     let v = teacher.len_vocab();
+
+    // 从 target/distill_teacher.bin 加载早停选出的教师权重（布局固定为 emb/w1/b1/w2/b2）。
+    let load_teacher = |model: &mut Lm| {
+        let blob =
+            std::fs::read("target/distill_teacher.bin").expect("缺 target/distill_teacher.bin");
+        let lens = [v * D, H * W * D, H, v * H, v];
+        let mut offset = 0usize;
+        let mut parts: Vec<Vec<f32>> = Vec::with_capacity(lens.len());
+        for len in lens {
+            let slice = &blob[offset..offset + len * 4];
+            let (words, _) = slice.as_chunks::<4>();
+            parts.push(words.iter().map(|w| f32::from_le_bytes(*w)).collect());
+            offset += len * 4;
+        }
+        model.emb = parts[0].clone();
+        model.w1 = parts[1].clone();
+        model.b1 = parts[2].clone();
+        model.w2 = parts[3].clone();
+        model.b2 = parts[4].clone();
+    };
+
+    // teacher 在真实窗口上的 logits 尺度（自适应温度用）。
+    let logits_scale = |model: &Lm| -> f32 {
+        let mut peak = 0.0f32;
+        for pair in valid.iter().take(20) {
+            let mut seq = vec![bos];
+            seq.extend(model.encode(&pair.code));
+            seq.push(sep);
+            seq.extend(model.encode(&pair.text));
+            seq.push(eos);
+            for t in 1..seq.len() {
+                let window = Lm::window_of(&seq[..t], pad);
+                let (_, _, logits, _, _) = model.forward(&window, false);
+                peak = peak.max(logits.iter().fold(0.0f32, |acc, x| acc.max(x.abs())));
+            }
+        }
+        peak
+    };
+
     // 诊断模式：加载存盘的 teacher 权重，用真实训练窗口统计（秒级，不训练）。
     // 上一版诊断用了 probe[..2] 这种 2-token 窗口，不代表真实分布，这里改成完整序列逐位置。
     if std::env::var("DISTILL_DIAG").is_ok() {
@@ -741,7 +784,8 @@ fn main() {
         }
         passed
     };
-    for step in 0..TEACHER_STEPS {
+    let use_cached = std::env::var("DISTILL_LOAD").is_ok();
+    for step in 0..if use_cached { 0 } else { TEACHER_STEPS } {
         for buffer in [&mut g_emb, &mut g_w1, &mut g_b1, &mut g_w2, &mut g_b2] {
             for slot in buffer.iter_mut() {
                 *slot = 0.0;
@@ -863,6 +907,20 @@ fn main() {
         println!("  早停：恢复验证集最优权重（验收 {best_pass}/200，loss {best_loss:.4}）");
     }
 
+    if use_cached {
+        load_teacher(&mut teacher);
+        println!("  已加载 target/distill_teacher.bin（跳过教师训练）");
+    }
+
+    // 自适应温度：按 teacher 的真实 logits 尺度定温（§11.34：固定 T 会随尺度失效）。
+    let scale = logits_scale(&teacher);
+    let kd_temp = if KD_AUTO_T {
+        (scale / 8.0).max(1e-3)
+    } else {
+        KD_TEMPERATURE
+    };
+    println!("  teacher logits 尺度 {scale:.2}｜KD 温度 {kd_temp:.4}");
+
     // 诊断：teacher 的 logits 尺度与 T 下的分布形状（§11.33 的 student 蒸崩怀疑由此而来）。
     {
         let probe = &sequences[0];
@@ -871,7 +929,7 @@ fn main() {
         let t_max = t_logits.iter().fold(0.0f32, |acc, x| acc.max(x.abs()));
         let t_nan = t_logits.iter().filter(|x| !x.is_finite()).count();
         let h_max = t_h.iter().fold(0.0f32, |acc, x| acc.max(x.abs()));
-        let probs = Lm::softmax_temp(&t_logits, KD_TEMPERATURE);
+        let probs = Lm::softmax_temp(&t_logits, kd_temp);
         let entropy: f32 = -probs
             .iter()
             .filter(|p| **p > 1e-9)
@@ -880,7 +938,7 @@ fn main() {
         let top = probs.iter().fold(0.0f32, |acc, x| acc.max(*x));
         println!(
             "  [诊断] teacher｜logits max {t_max:.2}｜logits/T max {:.1}｜h max {h_max:.2}｜非有限 {t_nan}｜熵 {entropy:.3} nats｜top p {top:.4}",
-            t_max / KD_TEMPERATURE
+            t_max / kd_temp
         );
     }
 
@@ -909,7 +967,7 @@ fn main() {
                 let (ce, dlogits) = if HIDDEN_LAMBDA > 0.0 {
                     Lm::softmax_loss(&logits, seq[t])
                 } else {
-                    let temp = KD_TEMPERATURE;
+                    let temp = kd_temp;
                     let p_t = Lm::softmax_temp(&t_logits, temp);
                     let p_s = Lm::softmax_temp(&logits, temp);
                     let kl: f32 = p_t
@@ -1032,7 +1090,7 @@ fn main() {
         let s_max = s_logits.iter().fold(0.0f32, |acc, x| acc.max(x.abs()));
         let s_nan = s_logits.iter().filter(|x| !x.is_finite()).count();
         let h_max = s_h.iter().fold(0.0f32, |acc, x| acc.max(x.abs()));
-        let probs = Lm::softmax_temp(&s_logits, KD_TEMPERATURE);
+        let probs = Lm::softmax_temp(&s_logits, kd_temp);
         let entropy: f32 = -probs
             .iter()
             .filter(|p| **p > 1e-9)
@@ -1041,7 +1099,7 @@ fn main() {
         let top = probs.iter().fold(0.0f32, |acc, x| acc.max(*x));
         println!(
             "  [诊断] student｜logits max {s_max:.2}｜logits/T max {:.1}｜h max {h_max:.2}｜非有限 {s_nan}｜熵 {entropy:.3} nats｜top p {top:.4}",
-            s_max / KD_TEMPERATURE
+            s_max / kd_temp
         );
     }
 
