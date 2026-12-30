@@ -1,28 +1,18 @@
-# trit-wspace — 三值权重空间编程
+# trit-wspace · 编辑和验证三值网络的权重
 
-把权重当**源码**：读出行为、写出补丁、验证后提交。不做权重梯度、不改 f32 latent，
-只编辑 `{-1,0,+1}` 的权重本身。
+如果一个小网络只答错一道题，能不能只改几个权重，又保住原来答对的部分？`trit-wspace` 把每次修改记成补丁，让你比较修改前后的输出，验证失败时回滚。
 
-> 学习式提议器（`train-proposer`）会用梯度训练一个**打分器**，但它只排序候选，
-> 不把梯度写回权重；权重编辑仍是离散、可审计的。
+[快速验证](#快速验证) · [命令行](#cli) · [查看示例源码](examples/program_xor.rs)
 
-> 外部背景（**未复现**）：2026-11-02 MIT CSAIL 报道 GPT-6 Astra 直接读写
-> Qwen3.5-0.8B 的原始权重，改约 **0.016%** 的权重把 MATH-500 从 **7.9% 提到 48.1%**，
-> 不走梯度（报道署名 Takehi 等）。本 crate 不复现该结果，只实现它暴露出的接口形态：
-> **读 / 写 / 验证**，并把三值的离散性变成可审计性。
+## 用异或看一次修改
 
-## 为什么三值适合权重空间编程
+两个开关的状态不同时灯亮，相同时灯灭。这就是异或（XOR）。两个布尔输入只有四种组合，可以一一检查。
 
-| 性质 | 三值权重 | f32 权重 |
-|---|---|---|
-| 一次编辑 | 离散、精确（三选一） | 连续值，误差不可复现 |
-| 判等 | 逐位相等 | 要容差 |
-| 回滚 | 存旧值即可逐位还原 | 要快照 |
-| 行为验证 | 有界域可**穷举**，给出完全等价 | 只能抽样/留出 |
-| 工件 | `WSP1` 文本可 diff、可校验和 | 二进制 blob |
+1. 用 `Oracle` 列出四个期望答案，对照网络当前的输出。
+2. 用 `Patch` 表示修改，例如把一个权重从 `−1` 改成 `0`。
+3. 再跑四组输入。即使修好了某一组，只要破坏了另一组，补丁就不该保留。
 
-代价：没有 f32 预训练生态；表达力受限；大规模穷举不可行。M0 的边界就是
-**小网络 + 有界域**。
+`WSP1` 保存可读的网络文本，`Journal` 记录编辑历史。权重取 `−1、0、+1`，候选打分器可以通过梯度学习排序，但不把梯度写回目标权重。四组全对只说明这个布尔函数通过了穷举。输入更多时，验证集之外的行为仍需单独检查。
 
 ## 技术树（做到哪、还缺什么）
 
@@ -37,7 +27,7 @@
 | L6 代数 | 消置换对称性、合并 | `merge`（贪心对齐 + 符号投票）+ `task`（任务向量投票）+ `dare`（DARE 丢弃） | 大规模合并 |
 | L7 规模 | GPU、外部容器/协议、模型库 | `safetensors`（`list` 任意维度、`import`/`export` 2D + 1D（bias 配对 / vector 工件），单/多张量多层，F32/F16/BF16；目录导入导出）+ `trit-export`（三值 GGUF v3 子集，CLI `import-gguf`/`export-gguf`） | GPU、模型库、llama.cpp 互操作 |
 
-## 三值的两条规范自由度（本库钉死）
+## 哪些改动不改变符号输出
 
 1. **正 scale 不改行为**：符号判决只看累加符号，scale 只影响 f32 读数；
 2. **隐藏单元置换**：交换第 `l` 层两行并交换第 `l+1` 层两列，行为不变。
@@ -50,8 +40,6 @@
 ```bash
 cargo test -p trit-wspace
 cargo run -p trit-wspace --example program_xor
-python scripts/mutation_check.py --pkg trit-wspace
-python scripts/module_budget.py
 ```
 
 ## 给模型 / 脚本的工具面
@@ -254,7 +242,7 @@ scale 按**行**单独记录差分，合并时对同一行取各任务目标值�
 写 WSP1 → 读回 → 合并/调权/λ 扫描；支持 `--data` CIFAR 夹具、`--hidden 8,16` 任意层端到端反向、
 `--activation tanh|relu`、`--init modulo|xorshift`、每层 Adam（latent/scale 分开 lr）、
 `--dare-rate`/`--dare-per-task`/`--by-block`/`--tune-with-dare`；
-`trit-train` 作为 dev-dependency，同为 L3；可复算 smoke：`python scripts/trit_train_tasks_smoke.py`）；
+`trit-train` 作为 dev-dependency，同为 L3；主工作区的复测入口为 `python scripts/trit_train_tasks_smoke.py`）；
 它支持 `--size`（8/16/32）、`--color`（16×16×3 或 32×32×3）、`--hidden N`、`--seeds N`（多 seed 均值/方差）
 与同架构 f32 基线（连续输入 + 连续权重），需要外部数据夹具，CI 只编译不运行。
 
@@ -277,10 +265,8 @@ CLI 的 `audit-shards` 是**流式**的：`ShardCursor` / `ShardReplay` 读一�
 （每片的文件、序号、条数、链头与文本摘要），`audit-shards` 有清单时按清单读文件并逐片核对
 摘要，缺片/多片/错序/内容替换都会直接报错。`wsp_shard` 支持 `start` / `limit` 分页按片返回
 （结果带 `total` / `next` / `manifest`），`wsp_audit_shards` 可带 `manifest` 复核。
-模板见 [`mcp.example.json`](mcp.example.json)。
-
-> 注册后需要**重启/重载 Qoder App**，工具目录才会出现；当前会话的 `mcp_list` 不会热更新。
-> 本地已注册的服务 key 是 `trit-wspace`，命令为 `trit-wspace mcp`。
+本节开头的 JSON 是注册模板。把 `command` 换成本机可执行文件的路径，保留 `args: ["mcp"]`。
+使用 Qoder App 时，注册后重载应用，再检查工具列表。
 
 ### 格式注册（`formats`）
 
@@ -303,8 +289,6 @@ patch`，只与最后一条比较——中间插入过别的编辑就说明工�
 
 ## 论文与来源
 
-- **Weight-space programming（外部报道，未复现）**：MIT CSAIL，2026-11-02，
-  Astra 读写 Qwen3.5-0.8B 原始权重；0.016% 权重、MATH-500 7.9%→48.1%。
 - A Survey of Weight Space Learning: Understanding, Representation, and Generation,
   arXiv:2603.10090（2026）——把 WSL 分成理解/表示/生成三支。
 - HyperNetworks, Ha/Dai/Le, ICLR 2017, arXiv:1609.09106。
